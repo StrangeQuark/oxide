@@ -1,0 +1,67 @@
+[package]
+name = "oxide-ide"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+description = "A native desktop IDE for local ACP coding agents"
+default-run = "oxide"
+
+[[bin]]
+name = "oxide"
+path = "src/main.rs"
+
+[[bin]]
+name = "oxide-mock-agent"
+path = "tests/fixtures/mock_agent.rs"
+
+[dependencies]
+acp = { package = "agent-client-protocol", version = "=5.6.1" }
+alacritty_terminal = "=0.26.0"
+anyhow = "1.0"
+base64 = "0.22"
+directories = "6.0"
+eframe = { version = "=0.38.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+futures = "0.3"
+ignore = "0.4"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+libc = "0.2"
+notify = "=9.0.0"
+pulldown-cmark = { version = "0.13", default-features = false }
+rfd = "=0.17.2"
+ropey = "=1.6.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+similar = "2.7"
+tempfile = "3.23"
+tokio = { version = "1.53", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "macros"] }
+tokio-util = { version = "0.7", features = ["codec", "compat", "rt"] }
+toml = "1.1"
+tree-sitter = "=0.27.2"
+tree-sitter-bash = "=0.25.1"
+tree-sitter-c = "=0.24.2"
+tree-sitter-cpp = "=0.23.4"
+tree-sitter-css = "=0.25.0"
+tree-sitter-html = "=0.23.2"
+tree-sitter-java = "=0.23.5"
+tree-sitter-javascript = "=0.25.0"
+tree-sitter-json = "=0.24.8"
+tree-sitter-md = "=0.5.4"
+tree-sitter-python = "=0.25.0"
+tree-sitter-rust = "=0.24.2"
+tree-sitter-sqlite3 = "=0.1.0"
+tree-sitter-toml-ng = "=0.7.0"
+tree-sitter-typescript = "=0.23.2"
+tree-sitter-xml = "=0.7.0"
+tree-sitter-yaml = "=0.7.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[profile.release]
+lto = "thin"
+opt-level = "s"
+strip = true
+
+[profile.dev]
+debug = 0

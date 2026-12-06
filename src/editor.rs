@@ -1,0 +1,559 @@
+use crate::workspace::{EDIT_LIMIT, TEXT_LIMIT, Workspace};
+use anyhow::{Result, bail};
+use eframe::egui::{self, Color32, FontId, TextFormat, text::LayoutJob};
+use ropey::Rope;
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
+use tree_sitter::{
+    InputEdit, Language, Parser, Point, Query, QueryCursor, StreamingIterator, Tree,
+};
+
+pub struct Syntax {
+    parser: Parser,
+    query: Query,
+    tree: Option<Tree>,
+    previous: String,
+    spans: Vec<(Range<usize>, Tone)>,
+}
+
+#[derive(Clone, Copy)]
+enum Tone {
+    Comment,
+    Keyword,
+    String,
+    Number,
+    Type,
+    Function,
+}
+
+pub const HIGHLIGHT_LIMIT: usize = 96 * 1024;
+pub const MAX_TABS: usize = 32;
+
+fn grammar(extension: &str) -> Option<(Language, &'static str)> {
+    Some(match extension {
+        "rs" | "rust" => (
+            tree_sitter_rust::LANGUAGE.into(),
+            tree_sitter_rust::HIGHLIGHTS_QUERY,
+        ),
+        "py" | "python" => (
+            tree_sitter_python::LANGUAGE.into(),
+            tree_sitter_python::HIGHLIGHTS_QUERY,
+        ),
+        "java" => (
+            tree_sitter_java::LANGUAGE.into(),
+            tree_sitter_java::HIGHLIGHTS_QUERY,
+        ),
+        "js" | "javascript" | "jsx" | "mjs" | "cjs" => (
+            tree_sitter_javascript::LANGUAGE.into(),
+            tree_sitter_javascript::HIGHLIGHT_QUERY,
+        ),
+        "ts" | "typescript" => (
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        ),
+        "tsx" => (
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        ),
+        "c" | "h" => (
+            tree_sitter_c::LANGUAGE.into(),
+            tree_sitter_c::HIGHLIGHT_QUERY,
+        ),
+        "cpp" | "cxx" | "cc" | "hpp" | "c++" => (
+            tree_sitter_cpp::LANGUAGE.into(),
+            tree_sitter_cpp::HIGHLIGHT_QUERY,
+        ),
+        "json" => (
+            tree_sitter_json::LANGUAGE.into(),
+            tree_sitter_json::HIGHLIGHTS_QUERY,
+        ),
+        "yaml" | "yml" => (
+            tree_sitter_yaml::LANGUAGE.into(),
+            tree_sitter_yaml::HIGHLIGHTS_QUERY,
+        ),
+        "xml" | "svg" => (
+            tree_sitter_xml::LANGUAGE_XML.into(),
+            tree_sitter_xml::XML_HIGHLIGHT_QUERY,
+        ),
+        "sql" => (
+            tree_sitter_sqlite3::LANGUAGE.into(),
+            tree_sitter_sqlite3::HIGHLIGHTS_QUERY,
+        ),
+        "sh" | "bash" => (
+            tree_sitter_bash::LANGUAGE.into(),
+            tree_sitter_bash::HIGHLIGHT_QUERY,
+        ),
+        "md" | "markdown" => (
+            tree_sitter_md::LANGUAGE.into(),
+            tree_sitter_md::HIGHLIGHT_QUERY_BLOCK,
+        ),
+        "html" | "htm" => (
+            tree_sitter_html::LANGUAGE.into(),
+            tree_sitter_html::HIGHLIGHTS_QUERY,
+        ),
+        "css" => (
+            tree_sitter_css::LANGUAGE.into(),
+            tree_sitter_css::HIGHLIGHTS_QUERY,
+        ),
+        "toml" => (
+            tree_sitter_toml_ng::LANGUAGE.into(),
+            tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
+        ),
+        _ => return None,
+    })
+}
+
+impl Tone {
+    fn from_capture(name: &str) -> Option<Self> {
+        match name.split('.').next()? {
+            "comment" | "spell" => Some(Self::Comment),
+            "keyword" | "operator" | "conditional" | "repeat" | "include" | "preproc" => {
+                Some(Self::Keyword)
+            }
+            "string" | "character" | "escape" => Some(Self::String),
+            "number" | "float" | "boolean" | "constant" => Some(Self::Number),
+            "type" | "tag" | "attribute" | "property" | "constructor" => Some(Self::Type),
+            "function" | "method" | "label" | "text" | "markup" => Some(Self::Function),
+            _ => None,
+        }
+    }
+
+    fn color(self, dark: bool) -> Color32 {
+        let rgb = match (self, dark) {
+            (Self::Comment, true) => (128, 144, 153),
+            (Self::Keyword, true) => (199, 161, 244),
+            (Self::String, true) => (156, 208, 167),
+            (Self::Number, true) => (239, 188, 126),
+            (Self::Type, true) => (119, 201, 219),
+            (Self::Function, true) => (145, 180, 247),
+            (Self::Comment, false) => (100, 112, 120),
+            (Self::Keyword, false) => (125, 62, 173),
+            (Self::String, false) => (44, 119, 67),
+            (Self::Number, false) => (151, 78, 23),
+            (Self::Type, false) => (15, 111, 128),
+            (Self::Function, false) => (45, 79, 167),
+        };
+        Color32::from_rgb(rgb.0, rgb.1, rgb.2)
+    }
+}
+
+impl Syntax {
+    pub fn new(extension: &str) -> Option<Self> {
+        let (language, source) = grammar(extension)?;
+        let mut parser = Parser::new();
+        parser.set_language(&language).ok()?;
+        let source = if matches!(extension, "ts" | "typescript" | "tsx") {
+            let common = r#"
+                ["const" "let" "var" "function" "return" "async" "await" "if" "else" "for" "while" "import" "from" "new"] @keyword
+                [(string) (template_string)] @string
+                [(true) (false) (null)] @constant
+                (number) @number
+                (comment) @comment
+                (function_declaration name: (identifier) @function)
+            "#;
+            let jsx = if extension == "tsx" {
+                "(jsx_opening_element name: (identifier) @tag) (jsx_closing_element name: (identifier) @tag)"
+            } else {
+                ""
+            };
+            std::borrow::Cow::Owned(format!("{source}\n{common}\n{jsx}"))
+        } else {
+            std::borrow::Cow::Borrowed(source)
+        };
+        let query = Query::new(&language, &source).ok()?;
+        Some(Self {
+            parser,
+            query,
+            tree: None,
+            previous: String::new(),
+            spans: Vec::new(),
+        })
+    }
+
+    fn update(&mut self, text: &str) {
+        if self.tree.is_some() && text == self.previous {
+            return;
+        }
+        if let Some(tree) = &mut self.tree {
+            tree.edit(&edit_between(&self.previous, text));
+        }
+        self.tree = self.parser.parse(text, self.tree.as_ref());
+        self.previous.clear();
+        self.previous.push_str(text);
+        self.spans.clear();
+        if let Some(tree) = &self.tree {
+            let mut cursor = QueryCursor::new();
+            cursor.set_match_limit(128);
+            let mut captures = cursor.captures(&self.query, tree.root_node(), text.as_bytes());
+            while let Some((matched, capture)) = captures.next() {
+                let capture = matched.captures()[*capture];
+                if let Some(tone) =
+                    Tone::from_capture(self.query.capture_names()[capture.index as usize])
+                {
+                    self.spans.push((capture.node.byte_range(), tone));
+                    if self.spans.len() >= 16_000 {
+                        break;
+                    }
+                }
+            }
+            self.spans
+                .sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
+        }
+    }
+
+    pub fn layout(syntax: Option<&mut Self>, ui: &egui::Ui, text: &str, wrap: f32) -> LayoutJob {
+        Self::layout_with_colors(
+            syntax,
+            text,
+            wrap,
+            ui.visuals().text_color(),
+            ui.visuals().dark_mode,
+        )
+    }
+
+    pub fn layout_with_colors(
+        syntax: Option<&mut Self>,
+        text: &str,
+        wrap: f32,
+        color: Color32,
+        dark: bool,
+    ) -> LayoutJob {
+        let font = FontId::monospace(13.0);
+        let format = TextFormat {
+            font_id: font.clone(),
+            color,
+            line_height: Some(19.0),
+            ..Default::default()
+        };
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = wrap;
+        if let Some(syntax) = syntax.filter(|_| text.len() <= HIGHLIGHT_LIMIT) {
+            syntax.update(text);
+            let mut end = 0;
+            for (range, tone) in &syntax.spans {
+                if range.start < end {
+                    continue;
+                }
+                job.append(&text[end..range.start], 0.0, format.clone());
+                job.append(
+                    &text[range.clone()],
+                    0.0,
+                    TextFormat {
+                        color: tone.color(dark),
+                        ..format.clone()
+                    },
+                );
+                end = range.end;
+            }
+            job.append(&text[end..], 0.0, format);
+        } else {
+            job.append(text, 0.0, format);
+        }
+        job
+    }
+}
+
+fn point(text: &str, offset: usize) -> Point {
+    let prefix = &text.as_bytes()[..offset];
+    Point::new(
+        prefix.iter().filter(|&&c| c == b'\n').count(),
+        prefix.iter().rev().take_while(|&&c| c != b'\n').count(),
+    )
+}
+
+fn edit_between(old: &str, new: &str) -> InputEdit {
+    let mut start = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut common_end = old[start..]
+        .bytes()
+        .rev()
+        .zip(new[start..].bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(old.len() - common_end)
+        || !new.is_char_boundary(new.len() - common_end)
+    {
+        common_end -= 1;
+    }
+    let old_end = old.len() - common_end;
+    let new_end = new.len() - common_end;
+    InputEdit {
+        start_byte: start,
+        old_end_byte: old_end,
+        new_end_byte: new_end,
+        start_position: point(old, start),
+        old_end_position: point(old, old_end),
+        new_end_position: point(new, new_end),
+    }
+}
+
+pub enum Conflict {
+    Changed(String),
+    Missing,
+    Unreadable(String),
+}
+
+pub struct Document {
+    pub path: PathBuf,
+    pub text: String,
+    pub preview: Option<Rope>,
+    pub base: String,
+    pub syntax: Option<Syntax>,
+    syntax_checked: bool,
+    pub selection: Option<Range<usize>>,
+    pub jump: Option<Range<usize>>,
+    pub conflict: Option<Conflict>,
+    pub epoch: u64,
+    pub revision: u64,
+    pub preview_jump: Option<usize>,
+}
+
+impl Document {
+    pub fn load(workspace: &Workspace, path: PathBuf) -> Result<Self> {
+        let text = workspace.read(&path, TEXT_LIMIT)?;
+        Ok(Self::new(path, text))
+    }
+
+    fn new(path: PathBuf, mut text: String) -> Self {
+        let preview = (text.len() > EDIT_LIMIT || text.lines().any(|line| line.len() > 16 * 1024))
+            .then(|| {
+                let rope = Rope::from_str(&text);
+                text = String::new();
+                rope
+            });
+        Self {
+            path,
+            base: text.clone(),
+            text,
+            preview,
+            syntax: None,
+            syntax_checked: false,
+            selection: None,
+            jump: None,
+            conflict: None,
+            epoch: 0,
+            revision: 0,
+            preview_jump: None,
+        }
+    }
+
+    pub fn widget_id(&self) -> egui::Id {
+        egui::Id::unique(("buffer", &self.path, self.epoch))
+    }
+
+    pub fn forget_widget(&self, ctx: &egui::Context) {
+        ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(self.widget_id()));
+    }
+
+    pub fn highlighter(&mut self) {
+        if !self.syntax_checked && self.preview.is_none() {
+            self.syntax_checked = true;
+            self.syntax = self
+                .path
+                .extension()
+                .and_then(|s| s.to_str())
+                .and_then(Syntax::new);
+        }
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.text != self.base
+    }
+
+    pub fn save(&mut self, workspace: &Workspace, overwrite: bool) -> Result<()> {
+        if self.preview.is_some() {
+            bail!("This file is in read-only large-file mode");
+        }
+        let mut dirty = workspace.dirty.lock().unwrap();
+        let disk = workspace.read_optional(&self.path, TEXT_LIMIT);
+        let expected = match (overwrite, &self.conflict) {
+            (true, Some(Conflict::Changed(text))) => {
+                matches!(&disk, Ok(Some(disk)) if disk == text)
+            }
+            (true, Some(Conflict::Missing)) => matches!(&disk, Ok(None)),
+            _ => matches!(&disk, Ok(Some(disk)) if disk == &self.base),
+        };
+        if !expected {
+            self.conflict = Some(Self::conflict_for(disk));
+            bail!("The disk version changed. Resolve the conflict before saving.");
+        }
+        let create = matches!(disk, Ok(None));
+        workspace.atomic_write(&self.path, &self.text, create)?;
+        self.base.clone_from(&self.text);
+        self.revision = self.revision.wrapping_add(1);
+        self.conflict = None;
+        dirty.remove(&self.path);
+        Ok(())
+    }
+
+    pub fn refresh(&mut self, disk: Result<Option<String>>) {
+        if let Ok(Some(text)) = &disk
+            && self
+                .preview
+                .as_ref()
+                .map_or(text == &self.base, |preview| preview == text.as_str())
+        {
+            self.conflict = None;
+            return;
+        }
+        if self.dirty() {
+            self.conflict = Some(Self::conflict_for(disk));
+        } else if let Ok(Some(text)) = disk {
+            self.replace_from_disk(text);
+        } else {
+            self.conflict = Some(Self::conflict_for(disk));
+        }
+    }
+
+    fn conflict_for(disk: Result<Option<String>>) -> Conflict {
+        match disk {
+            Ok(Some(text)) => Conflict::Changed(text),
+            Ok(None) => Conflict::Missing,
+            Err(error) => Conflict::Unreadable(error.to_string()),
+        }
+    }
+
+    pub fn replace_from_disk(&mut self, text: String) {
+        let epoch = self.epoch.wrapping_add(1);
+        let revision = self.revision.wrapping_add(1);
+        *self = Self::new(self.path.clone(), text);
+        self.epoch = epoch;
+        self.revision = revision;
+    }
+
+    pub fn goto_line(&mut self, line: usize) {
+        if let Some(preview) = &self.preview {
+            self.preview_jump = Some(
+                line.saturating_sub(1)
+                    .min(preview.len_lines().saturating_sub(1)),
+            );
+            return;
+        }
+        let char_index = self
+            .text
+            .split_inclusive('\n')
+            .take(line.saturating_sub(1))
+            .map(|line| line.chars().count())
+            .sum();
+        self.jump = Some(char_index..char_index);
+    }
+
+    pub fn selected(&self) -> Option<String> {
+        let range = self.selection.as_ref()?;
+        (!range.is_empty()).then(|| {
+            self.text
+                .chars()
+                .skip(range.start)
+                .take(range.len())
+                .collect()
+        })
+    }
+
+    pub fn find_next(&mut self, query: &str) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let end = self.selection.as_ref().map_or(0, |range| range.end);
+        let start = self
+            .text
+            .char_indices()
+            .nth(end)
+            .map_or(self.text.len(), |(i, _)| i);
+        let position = self.text[start..]
+            .find(query)
+            .map(|at| at + start)
+            .or_else(|| self.text.find(query));
+        if let Some(position) = position {
+            let char_index = self.text[..position].chars().count();
+            self.jump = Some(char_index..char_index + query.chars().count());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_dirty(&self, workspace: &Workspace) {
+        let mut dirty = workspace.dirty.lock().unwrap();
+        if self.dirty() {
+            dirty.insert(self.path.clone());
+        } else {
+            dirty.remove(&self.path);
+        }
+    }
+}
+
+pub fn label(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supported_queries_load_and_incremental_unicode_edits_reparse() {
+        for (ext, text) in [
+            ("java", "class Example { int x = 2; }"),
+            ("js", "const value = 'test';"),
+            ("ts", "type Value = string;"),
+            ("tsx", "const a = <div>hello</div>;"),
+            ("py", "def main():\n    return 1"),
+            ("rs", "fn main() { let x = 2; }"),
+            ("c", "int main(void) { return 2; }"),
+            ("cpp", "class Example { int x = 2; };"),
+            ("json", r#"{"name":"sample", "count":2}"#),
+            ("yaml", "sample: true\n"),
+            ("xml", "<sample key=\"value\"/>"),
+            ("sql", "SELECT 'sample' FROM items WHERE id = 2;"),
+            ("sh", "# test\necho 'sample'"),
+            ("md", "# Sample\n\n- paragraph"),
+            ("html", "<div class=\"a\">Sample</div>"),
+            ("css", ".sample { color: red; }"),
+            ("toml", "[sample]\nvalue = 2\n"),
+        ] {
+            let mut syntax =
+                Syntax::new(ext).unwrap_or_else(|| panic!("query did not compile for {ext}"));
+            syntax.update(text);
+            assert!(!syntax.spans.is_empty(), "no highlights for {ext}");
+        }
+        let mut syntax = Syntax::new("rs").unwrap();
+        syntax.update("fn main() { let x = \"λ\"; }");
+        let updated = "fn main() { let x = \"é\"; }";
+        syntax.update(updated);
+        assert_eq!(syntax.tree.unwrap().root_node().end_byte(), updated.len());
+    }
+
+    #[test]
+    fn save_keeps_external_and_unsaved_versions_until_resolved() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(root.path()).unwrap();
+        let path = workspace.root.join("sample.txt");
+        workspace.atomic_write(&path, "original", true).unwrap();
+        let mut document = Document::load(&workspace, path.clone()).unwrap();
+        document.text = "editor version".into();
+        document.set_dirty(&workspace);
+        workspace
+            .atomic_write(&path, "external version", false)
+            .unwrap();
+        assert!(document.save(&workspace, false).is_err());
+        assert!(
+            matches!(&document.conflict, Some(Conflict::Changed(text)) if text == "external version")
+        );
+        assert_eq!(document.text, "editor version");
+        assert_eq!(workspace.read(&path, 512).unwrap(), "external version");
+        document.save(&workspace, true).unwrap();
+        assert_eq!(workspace.read(&path, 512).unwrap(), "editor version");
+        assert!(!document.dirty());
+    }
+}

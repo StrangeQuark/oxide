@@ -1,0 +1,26 @@
+# Copy this file to the configuration location shown under View > Diagnostics.
+idle_agent_minutes = 15
+# shell = "/bin/bash"
+
+# Built-in profiles are provided for codex, claude, gemini, grok, and opencode.
+# To override one, use the same id and supply the full profile.
+# [[agents]]
+# id = "grok"
+# name = "Grok Build"
+# executable = "/absolute/path/to/grok"
+# args = ["--no-auto-update", "agent", "stdio"]
+# documentation = "https://docs.grok.com/build/overview"
+# [agents.env_from]
+# XAI_API_KEY = "XAI_API_KEY"
+# GROK_HOME = "GROK_HOME"
+
+# [[agents]]
+# id = "company-acp"
+# name = "Company Agent"
+# executable = "/absolute/path/to/company-agent"
+# args = ["acp"]
+# cwd = "." # Relative to the workspace, or an absolute directory inside it.
+# [agents.env]
+# COMPANY_REGION = "us-east"
+# [agents.env_from]
+# COMPANY_API_KEY = "COMPANY_AGENT_TOKEN"

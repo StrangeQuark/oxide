@@ -1,0 +1,592 @@
+use super::{accent, heading, primary, workbench::diff_color};
+use crate::{
+    agents::{
+        backend::Command,
+        events::{Decision, Interaction},
+    },
+    app::{Dialog, Ide, Pending},
+    editor::label,
+};
+use eframe::egui::{self, Align, Button, Key, Modal, RichText, ScrollArea, TextEdit, Ui};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::PathBuf};
+
+impl Ide {
+    pub fn dialogs(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        let mut keep = true;
+        let mut next = None;
+        let response = Modal::new(egui::Id::unique("workbench-dialog")).show(ctx, |ui| {
+            ui.set_width(ui.ctx().content_rect().width().mul_add(0.66, 0.0).clamp(415.0, 875.0));
+            let focus = std::mem::take(&mut self.focus_dialog);
+            match &mut dialog {
+                Dialog::Switch(path) => {
+                    ui.heading("Switch workspace?");
+                    ui.label(path.display().to_string());
+                    ui.weak("Unsaved editor changes will be discarded. Active agent connections will close.");
+                    if ui.button("Switch workspace").clicked() {
+                        let result = self.open_workspace(path.clone());
+                        self.report(result);
+                        keep = false;
+                    }
+                }
+                Dialog::Trust => {
+                    ui.heading("Workspace trust");
+                    if let Some(workspace) = &self.workspace {
+                        let root = workspace.root.clone();
+                        ui.monospace(root.display().to_string());
+                        ui.label("Trust allows local agents to start in this folder. Agents run with the access granted by their own sandbox and your operating system.");
+                        if self.trusted() {
+                            if ui.add_enabled(!self.conversations.iter().any(|thread| thread.busy),
+                                Button::new("Revoke trust and disconnect agents")).clicked() {
+                                self.prefs.trusted.retain(|path| path != &root);
+                                self.manager.close_all();
+                                self.schedule_save();
+                                keep = false;
+                            }
+                        } else if primary(ui, "Trust this workspace").clicked() {
+                            self.prefs.trusted.push(root);
+                            self.schedule_save();
+                            self.status = "Workspace trusted".into();
+                            if let Some(key) = self.thread {
+                                let result = self.connect(key);
+                                self.report(result);
+                            }
+                            keep = false;
+                        }
+                    }
+                }
+                Dialog::New { directory, base, input } => {
+                    ui.heading("Create workspace item");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(directory, false, "File");
+                        ui.radio_value(directory, true, "Folder");
+                    });
+                    ui.weak(base.display().to_string());
+                    let enter = text_field(ui, input, "Name", focus);
+                    if (primary(ui, "Create").clicked() || enter) && !input.trim().is_empty() {
+                        let result = (|| {
+                            let workspace = self.workspace()?.clone();
+                            let parent = workspace.directory(base)?;
+                            let path = parent.join(input.as_str());
+                            workspace.relative(&path)?;
+                            anyhow::ensure!(path != workspace.root && path != parent, "Enter a name under this directory");
+                            if *directory {
+                                workspace.create_directory(&path)?;
+                            } else {
+                                workspace.atomic_write(&path, "", true)?;
+                                self.open_doc(path.clone(), None)?;
+                            }
+                            self.tree.invalidate();
+                            self.files = None;
+                            self.selected_path = Some(path);
+                            Ok(())
+                        })();
+                        keep = result.is_err();
+                        self.report(result);
+                    }
+                }
+                Dialog::Move { from, input } => {
+                    ui.heading("Rename or move");
+                    ui.weak(label(from));
+                    let enter = text_field(ui, input, "Workspace-relative destination", focus);
+                    if primary(ui, "Move").clicked() || enter {
+                        let result = self.workspace().and_then(|workspace| workspace.file_path(input))
+                            .and_then(|to| self.file_action(from, Some(&to)));
+                        keep = result.is_err();
+                        self.report(result);
+                    }
+                }
+                Dialog::Delete(path) => {
+                    ui.heading("Delete workspace item?");
+                    ui.monospace(path.display().to_string());
+                    ui.weak("Folders are deleted with their contents. This operation is permanent.");
+                    if ui.button("Delete permanently").clicked() {
+                        let result = self.file_action(path, None);
+                        keep = result.is_err();
+                        self.report(result);
+                    }
+                }
+                Dialog::CloseFile(index) => {
+                    ui.heading("Close unsaved file?");
+                    if let Some(doc) = self.docs.get(*index) { ui.label(label(&doc.path)); }
+                    if ui.button("Discard editor changes").clicked() {
+                        self.close_file(*index, true);
+                        keep = false;
+                    }
+                }
+                Dialog::Quit => {
+                    ui.heading("Quit Oxide?");
+                    ui.label("Unsaved editor changes will be discarded and active agents will disconnect.");
+                    if ui.button("Quit Oxide").clicked() {
+                        self.close_ok = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        keep = false;
+                    }
+                }
+                Dialog::Line { input } => {
+                    ui.heading("Go to Line");
+                    let enter = text_field(ui, input, "Line number", focus);
+                    if primary(ui, "Go").clicked() || enter {
+                        if let Ok(line) = input.parse::<usize>()
+                            && let Some(doc) = self.selected.and_then(|index| self.docs.get_mut(index)) {
+                            doc.goto_line(line.max(1));
+                            keep = false;
+                        } else { self.fail("Enter a line number"); }
+                    }
+                }
+                Dialog::Quick { query } => {
+                    ui.heading("Quick Open");
+                    self.refresh_files();
+                    let enter = text_field(ui, query, "File name or relative path", focus);
+                    let mut chosen = None;
+                    if let (Some(files), Some(workspace)) = (&self.files, &self.workspace) {
+                        let needle = query.to_lowercase();
+                        let mut matches: Vec<_> = files.iter().filter_map(|path| {
+                            let short = path.strip_prefix(&workspace.root).ok()?.to_string_lossy();
+                            let lower = short.to_lowercase();
+                            let position = lower.find(&needle)?;
+                            let prefix = path.file_name().is_some_and(|name| name.to_string_lossy().to_lowercase().starts_with(&needle));
+                            Some((!prefix, position, short, path))
+                        }).collect();
+                        if !needle.is_empty() {
+                            matches.sort_unstable_by(|a,b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+                        }
+                        if enter { chosen = matches.first().map(|(_, _, _, path)| (*path).clone()); }
+                        if matches.is_empty() { ui.weak("No matching files"); }
+                        ScrollArea::vertical().max_height(320.0).show_rows(ui, 24.0, matches.len(), |ui, range| {
+                            for (_, _, label, path) in &matches[range] {
+                                if ui.add(Button::new(label.as_ref()).frame(false).truncate()).clicked() {
+                                    chosen = Some((*path).clone());
+                                }
+                            }
+                        });
+                    } else { ui.spinner(); }
+                    if let Some(path) = chosen {
+                        let result = self.open_doc(path, None);
+                        keep = result.is_err();
+                        self.report(result);
+                    }
+                }
+                Dialog::Search { query, regex } => {
+                    ui.heading("Search Workspace");
+                    let response = ui.add(TextEdit::singleline(query).desired_width(f32::INFINITY).hint_text("Search file contents"));
+                    if focus { response.request_focus(); }
+                    if ui.checkbox(regex, "Regular expression").changed() || response.changed() {
+                        self.search(query.clone(), *regex);
+                    }
+                    if self.searching { ui.spinner(); }
+                    else if !query.is_empty() { ui.weak(format!("{} matches{}", self.hits.len(),
+                        if self.hits.len() == 1000 { " · result limit reached" } else { "" })); }
+                    let mut open = None;
+                    ScrollArea::vertical().id_salt("search-results").max_height(365.0)
+                        .show_rows(ui, 35.0, self.hits.len(), |ui, range| {
+                            for hit in &self.hits[range] {
+                                let path = self.workspace.as_ref().and_then(|workspace|
+                                    hit.path.strip_prefix(&workspace.root).ok()).unwrap_or(&hit.path);
+                                ui.horizontal(|ui| {
+                                    if ui.link(format!("{}:{}", path.display(), hit.line)).clicked() {
+                                        open = Some((hit.path.clone(), hit.line));
+                                    }
+                                    ui.add(egui::Label::new(RichText::new(&hit.text).monospace().weak()).truncate());
+                                });
+                                ui.separator();
+                            }
+                        });
+                    if let Some((path, line)) = open {
+                        let result = self.open_doc(path, Some(line));
+                        keep = result.is_err();
+                        self.report(result);
+                    }
+                }
+                Dialog::Diff { title, lines, reverse } => {
+                    ui.heading(title.as_str());
+                    if lines.is_empty() { ui.weak("No text changes"); }
+                    let mut open = None;
+                    ui.horizontal(|ui| {
+                        if let Some((key, edit)) = reverse {
+                            if ui.link(edit.path.display().to_string()).clicked() { open = Some(edit.path.clone()); }
+                            if ui.button("Reverse edit…").clicked() {
+                                next = Some(Dialog::Reverse(*key, edit.clone()));
+                                keep = false;
+                            }
+                        }
+                        if ui.button("Copy diff").clicked() {
+                            ctx.copy_text(lines.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n"));
+                        }
+                    });
+                    if let Some(path) = open {
+                        let result = self.open_doc(path, None);
+                        self.report(result);
+                        keep = false;
+                    }
+                    ScrollArea::both().max_height(500.0).show_rows(ui, 19.0, lines.len(), |ui, rows| {
+                        for (tag, line) in &lines[rows] {
+                            ui.label(RichText::new(line).monospace().color(diff_color(ui, *tag)));
+                        }
+                    });
+                }
+                Dialog::Reverse(key, edit) => {
+                    ui.heading("Reverse this agent edit?");
+                    ui.monospace(edit.path.display().to_string());
+                    ui.label("Oxide will check that the file still matches the agent’s last client write.");
+                    if ui.button("Reverse edit").clicked() {
+                        let result = self.workspace().and_then(|workspace| workspace.reverse(edit));
+                        if result.is_ok() {
+                            if let Some(index) = self.thread_index(*key) {
+                                self.conversations[index].changes.retain(|change| change.path != edit.path);
+                            }
+                            keep = false;
+                        }
+                        self.report(result);
+                    }
+                }
+                Dialog::Auth { key, method } => {
+                    ui.heading("Agent terminal sign-in");
+                    ui.label("Start the configured agent interactively using its advertised authentication options.");
+                    ui.monospace(format!("Additional arguments\n{:#?}", method.args));
+                    if !method.env.is_empty() {
+                        ui.monospace(format!("Environment overrides\n{}", method.env.keys().cloned().collect::<Vec<_>>().join(", ")));
+                    }
+                    if primary(ui, "Open authentication terminal").clicked() {
+                        let result = self.start_auth(*key, method.clone());
+                        keep = result.is_err();
+                        self.report(result);
+                    }
+                }
+                Dialog::Link(url) => {
+                    ui.heading("Open external link?");
+                    ui.monospace(url.as_str());
+                    if primary(ui, "Open in browser").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(url.as_str()));
+                        keep = false;
+                    }
+                }
+                Dialog::DeleteSession(key, id) => {
+                    ui.heading("Delete agent conversation?");
+                    ui.label("The agent will remove this session from its history.");
+                    if ui.button("Delete conversation").clicked() {
+                        self.send_agent(*key, Command::Delete(id.clone()));
+                        keep = false;
+                    }
+                }
+            }
+            if keep {
+                ui.separator();
+                if ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| ui.button("Close")).inner.clicked() {
+                    keep = false;
+                }
+            }
+        });
+        if response.should_close() {
+            keep = false;
+        }
+        if keep {
+            self.dialog = Some(dialog);
+        } else {
+            if matches!(dialog, Dialog::Search { .. }) {
+                self.cancel_search();
+            }
+            if let Some(next) = next {
+                self.show_dialog(next);
+            }
+        }
+    }
+
+    pub fn approvals(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.questions.front_mut() else {
+            return;
+        };
+        let agent = self
+            .conversations
+            .iter()
+            .find(|thread| thread.key == pending.key)
+            .map(|thread| thread.profile.as_str())
+            .unwrap_or("Agent");
+        let mut action = None;
+        let window = Modal::new(egui::Id::unique("acp-interaction")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.label(RichText::new(agent).color(accent(ui)).strong());
+            ScrollArea::vertical().max_height(430.0).show(ui, |ui| {
+                match &pending.question.request {
+                    Interaction::Permission { title, options, details } => {
+                        ui.heading("Tool permission");
+                        ui.label(title);
+                        if !details.is_empty() {
+                            egui::CollapsingHeader::new("Tool arguments").show(ui, |ui| { ui.monospace(details); });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for option in options {
+                                if ui.button(&option.label).on_hover_text(&option.description).clicked()
+                                    && let Some(id) = option.value.as_str() {
+                                    action = Some(Decision::Selected(id.to_owned()));
+                                }
+                            }
+                        });
+                    }
+                    Interaction::Terminal { command, args, cwd, env } => {
+                        ui.heading("Agent terminal command");
+                        ui.label("Approve the command for this workspace. It will run under your account.");
+                        ui.monospace(format!("{command:?} {args:?}"));
+                        ui.weak(cwd.display().to_string());
+                        if !env.is_empty() {
+                            egui::CollapsingHeader::new(format!("Environment overrides ({})", env.len())).show(ui, |ui| {
+                                for (key, value) in env { ui.monospace(format!("{key} = {value:?}")); }
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            if primary(ui, "Run once").clicked() { action = Some(Decision::Allow); }
+                            if ui.button("Deny").clicked() { action = Some(Decision::Deny); }
+                        });
+                    }
+                    Interaction::Form { .. } => action = form(ui, pending),
+                }
+            });
+            if ui.button("Cancel request").clicked() { action = Some(Decision::Cancel); }
+        });
+        if window.should_close() && action.is_none() {
+            action = Some(Decision::Cancel);
+        }
+        if let Some(action) = action
+            && let Some(pending) = self.questions.pop_front()
+        {
+            let _ = pending.question.answer.send(action);
+        }
+    }
+}
+
+fn text_field(ui: &mut Ui, text: &mut String, hint: &str, focus: bool) -> bool {
+    let response = ui.add(
+        TextEdit::singleline(text)
+            .char_limit(2048)
+            .desired_width(f32::INFINITY)
+            .hint_text(hint),
+    );
+    if focus {
+        response.request_focus();
+    }
+    response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter))
+}
+
+fn form(ui: &mut Ui, pending: &mut Pending) -> Option<Decision> {
+    let Interaction::Form { message, schema } = &pending.question.request else {
+        return None;
+    };
+    ui.heading("Agent question");
+    ui.label(message);
+    let mut content = BTreeMap::new();
+    let mut valid = true;
+    if let Some(properties) = schema["properties"].as_object() {
+        if properties.len() > 32 {
+            valid = false;
+            ui.weak("This form exceeds 32 fields.");
+        }
+        let required = schema["required"].as_array();
+        for (key, property) in properties.iter().take(32) {
+            let required = required.is_some_and(|list| list.contains(&json!(key)));
+            let title = property["title"].as_str().unwrap_or(key);
+            heading(ui, &format!("{title}{}", if required { " *" } else { "" }));
+            if let Some(desc) = property["description"].as_str() {
+                ui.weak(desc);
+            }
+            let entry =
+                pending
+                    .form
+                    .entry(key.clone())
+                    .or_insert_with(|| match &property["default"] {
+                        Value::Null => String::new(),
+                        Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    });
+            let kind = property["type"].as_str().unwrap_or("string");
+            let mut choices: Vec<(String, String)> = property["enum"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|option| {
+                    Some((option.as_str()?.to_owned(), option.as_str()?.to_owned()))
+                })
+                .collect();
+            choices.extend(
+                property["oneOf"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|option| {
+                        Some((
+                            option["const"].as_str()?.to_owned(),
+                            option["title"].as_str()?.to_owned(),
+                        ))
+                    }),
+            );
+            let field = if kind == "boolean" {
+                choices = vec![("true".into(), "Yes".into()), ("false".into(), "No".into())];
+                choose(ui, key, entry, &choices);
+                entry.parse::<bool>().ok().map(Value::Bool)
+            } else if kind == "array" {
+                let mut selected: Vec<String> = serde_json::from_str(entry).unwrap_or_default();
+                let options = property["items"]["enum"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|option| {
+                        Some((option.as_str()?.to_owned(), option.as_str()?.to_owned()))
+                    })
+                    .chain(
+                        property["items"]["anyOf"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|option| {
+                                Some((
+                                    option["const"].as_str()?.to_owned(),
+                                    option["title"].as_str()?.to_owned(),
+                                ))
+                            }),
+                    );
+                for (value, title) in options.take(60) {
+                    let mut checked = selected.contains(&value);
+                    if ui.checkbox(&mut checked, title).changed() {
+                        if checked {
+                            selected.push(value);
+                        } else {
+                            selected.retain(|item| item != &value);
+                        }
+                    }
+                }
+                *entry = serde_json::to_string(&selected).unwrap_or_default();
+                if !required && selected.is_empty() {
+                    None
+                } else {
+                    Some(json!(selected))
+                }
+            } else if !choices.is_empty() {
+                choose(ui, key, entry, &choices);
+                choices
+                    .iter()
+                    .find(|(value, _)| value == entry)
+                    .map(|(value, _)| json!(value))
+            } else {
+                ui.add(
+                    TextEdit::singleline(entry)
+                        .char_limit(4096)
+                        .desired_width(f32::INFINITY),
+                );
+                match kind {
+                    "integer" => entry.parse::<i64>().ok().map(|number| json!(number)),
+                    "number" => entry
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .map(|n| json!(n)),
+                    "string" if !entry.is_empty() => Some(json!(entry)),
+                    _ => None,
+                }
+            };
+            if let Some(value) = field {
+                let mut field_ok = true;
+                if let Some(number) = value.as_f64() {
+                    field_ok &= property["minimum"].as_f64().is_none_or(|min| number >= min);
+                    field_ok &= property["maximum"].as_f64().is_none_or(|max| number <= max);
+                }
+                if let Some(length) = value
+                    .as_str()
+                    .map(|text| text.chars().count())
+                    .or_else(|| value.as_array().map(Vec::len))
+                {
+                    let (min, max) = if kind == "array" {
+                        ("minItems", "maxItems")
+                    } else {
+                        ("minLength", "maxLength")
+                    };
+                    field_ok &= property[min]
+                        .as_u64()
+                        .is_none_or(|min| length as u64 >= min);
+                    field_ok &= property[max]
+                        .as_u64()
+                        .is_none_or(|max| length as u64 <= max);
+                }
+                valid &= field_ok;
+                if !field_ok {
+                    ui.weak("Value is outside the allowed range.");
+                }
+                content.insert(key.clone(), value);
+            } else if required || !entry.is_empty() {
+                ui.weak("Enter a valid value.");
+                valid = false;
+            }
+        }
+    }
+    ui.horizontal(|ui| {
+        if ui.add_enabled(valid, Button::new("Send answer")).clicked() {
+            Some(Decision::Form(content))
+        } else if ui.button("Decline").clicked() {
+            Some(Decision::Deny)
+        } else {
+            None
+        }
+    })
+    .inner
+}
+
+fn choose(ui: &mut Ui, key: &str, entry: &mut String, choices: &[(String, String)]) {
+    let title = choices
+        .iter()
+        .find(|(value, _)| value == entry)
+        .map_or("Select…", |(_, title)| title);
+    egui::ComboBox::from_id_salt(("form-select", key))
+        .selected_text(title)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(entry, String::new(), "Select…");
+            for (value, title) in choices {
+                ui.selectable_value(entry, value.clone(), title);
+            }
+        });
+}
+
+pub fn parse_link(url: &str, root: &std::path::Path) -> Option<(PathBuf, Option<usize>)> {
+    if url.contains("://") && !url.starts_with("file:///") {
+        return None;
+    }
+    if url.contains('\0') {
+        return None;
+    }
+    let url = url.strip_prefix("file://").unwrap_or(url);
+    let (path, line) = if let Some((path, suffix)) = url.rsplit_once("#L") {
+        (
+            path,
+            suffix.split('-').next().and_then(|line| line.parse().ok()),
+        )
+    } else if let Some((path, suffix)) = url.rsplit_once(':') {
+        if let Ok(line) = suffix.parse() {
+            if let Some((path, previous)) = path.rsplit_once(':')
+                && let Ok(previous) = previous.parse()
+            {
+                (path, Some(previous))
+            } else {
+                (path, Some(line))
+            }
+        } else {
+            (url, None)
+        }
+    } else {
+        (url, None)
+    };
+    let bytes = path.as_bytes();
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+            result.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            result.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let path = root.join(crate::git::path_bytes(&result));
+    Some((path, line))
+}

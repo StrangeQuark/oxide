@@ -1,0 +1,11 @@
+pub mod agents;
+pub mod app;
+pub mod config;
+mod diagnostics;
+mod editor;
+mod git;
+mod process;
+mod search;
+mod terminal;
+mod ui;
+pub mod workspace;
