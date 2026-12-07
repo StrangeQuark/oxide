@@ -177,6 +177,37 @@ async fn login_native_codex_and_stream_a_turn() {
     assert!(
         matches!(event(&mut manager).await, Event::PromptFinished(reason) if reason == "interrupted")
     );
+    for (mode, text) in [
+        ("full-access", "Full access fixture"),
+        ("read-only", "Read only fixture"),
+    ] {
+        manager
+            .send(
+                1,
+                Command::Setting {
+                    id: "mode".into(),
+                    value: mode.into(),
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(event(&mut manager).await, Event::Update(Update::Settings(settings))
+            if settings.iter().any(|setting| setting.id == "mode" && setting.current == mode))
+        );
+        manager
+            .send(
+                1,
+                Command::Prompt {
+                    text: text.into(),
+                    attachments: vec![],
+                },
+            )
+            .unwrap();
+        assert!(matches!(event(&mut manager).await, Event::PromptStarted(_)));
+        assert!(
+            matches!(event(&mut manager).await, Event::PromptFinished(reason) if reason == "completed")
+        );
+    }
     manager.close(1);
     assert!(matches!(event(&mut manager).await, Event::Disconnected(_)));
     start(&mut manager, Some("fixture-thread".into()));

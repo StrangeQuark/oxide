@@ -20,8 +20,8 @@ Run without a path to reopen the most recent workspace or select a folder. Nativ
 ## Workflow
 
 1. Open a workspace and select **Workspace Trust** in the status bar when you are ready to run agents there.
-2. Open **View → Agents** and select **Install…** for the agent you want. For Codex, select **Sign in with ChatGPT** in the Assistant and finish in your browser. Oxide detects completion automatically and shows **New conversation** once Codex confirms your account and loads models. Select **Sign out** next to **Agents** to disconnect native Codex and return to sign-in. Other agents have their own sign-in methods.
-3. Enter a prompt. Use **Attach** for the active file, selected editor text, or a compatible image. Type `@` to find and explicitly attach a workspace file. Type `/` for commands the agent advertises.
+2. Open **View → Agents** and select **Install…** for the agent you want. For Codex, select **Sign in with ChatGPT** in the Assistant and finish in your browser. Oxide detects completion automatically and shows **New conversation** once Codex confirms your account and loads models. Select **Sign out** next to **History** to sign out of native Codex. Other agents have their own sign-in methods.
+3. Enter a prompt and press **Enter** to send it. Use **+** for the active file, selected editor text, or a compatible image. Type `@` to find and explicitly attach a workspace file. Type `/` for commands the agent advertises. Use **Stop** to interrupt a running turn.
 4. Review agent permission choices and requested terminal commands. Use **Review workspace diff** for the Git working tree and **Changes made through Oxide** for reversible client-mediated edits.
 5. Select **History** to reopen a conversation. When the agent supports history loading, Oxide reloads the native transcript. The local transcript cache is available when restoration is unsupported.
 
@@ -35,7 +35,8 @@ Run without a path to reopen the most recent workspace or select a folder. Nativ
 | Ctrl+Tab / Ctrl+W | Cycle / close editor tabs |
 | Ctrl+` / Ctrl+Shift+` | Toggle / create a terminal |
 | Ctrl+Shift+A | Show and focus the assistant |
-| Ctrl+Enter | Send a prompt |
+| Enter | Send a prompt while the composer is focused |
+| Shift+Enter | Add a line to the prompt |
 
 Right-click an Explorer item to create, rename, move, delete, or copy its path. Use **Source Control** to review diffs, stage, unstage, commit, switch local branches, pull with fast-forward only, or push. For remotes that need interactive authentication, sign in through your normal Git credential helper or terminal.
 
@@ -43,7 +44,7 @@ Oxide automatically reloads saved buffers that change on disk. If a file also ha
 
 ## Agents and settings
 
-On Linux x86-64, **View → Agents** downloads and verifies the selected integration from its official distribution source. You can keep multiple integrations installed. Disconnect an agent before selecting **Remove…** or **Update…**. Downloads live in the `agents` subdirectory of Oxide's state directory. Native Codex uses a separate sign-in for Oxide whether its executable is installed through Oxide or already available locally. Removal preserves your provider login and conversation history.
+On Linux x86-64, **View → Agents** downloads and verifies the selected integration from its official distribution source. You can keep multiple integrations installed. From that dialog, disconnect an agent before selecting **Remove…** or **Update…**. Downloads live in the `agents` subdirectory of Oxide's state directory. Native Codex uses a separate sign-in for Oxide whether its executable is installed through Oxide or already available locally. Removal preserves your provider login and conversation history.
 
 At startup, Oxide checks for newer stable releases of installed managed agents in the background. Select **Upgrade** in the popup to download and install an update. Choose **Later** to find it again under **View → Agents**.
 

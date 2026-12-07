@@ -78,7 +78,7 @@ async fn official_managed_download_and_handshake() -> anyhow::Result<()> {
                     println!("{id} {} handshake · {version} · {} advertised authentication methods · {} installed bytes", installed.version, auth.len(), installed.bytes);
                     return Ok(());
                 }
-                Event::Disconnected(reason) => anyhow::bail!("{reason}"),
+                Event::Disconnected(reason) => anyhow::bail!("{}", reason.as_deref().unwrap_or("Agent disconnected")),
                 _ => {}
             }
         }

@@ -83,12 +83,37 @@ pub fn run() {
                 assert_eq!(params["threadId"], thread);
                 assert_eq!(params["model"], "fixture-model");
                 assert_eq!(params["effort"], "low");
-                assert_eq!(params["sandboxPolicy"]["type"], "workspaceWrite");
+                let prompt = params["input"][0]["text"].as_str().unwrap();
+                match prompt {
+                    "Full access fixture" => {
+                        assert_eq!(params["sandboxPolicy"], json!({"type":"dangerFullAccess"}));
+                        assert_eq!(params["approvalPolicy"], "never");
+                    }
+                    "Read only fixture" => {
+                        assert_eq!(
+                            params["sandboxPolicy"],
+                            json!({"type":"readOnly","networkAccess":false})
+                        );
+                        assert_eq!(params["approvalPolicy"], "on-request");
+                    }
+                    _ => {
+                        assert_eq!(params["sandboxPolicy"]["type"], "workspaceWrite");
+                        assert_eq!(params["sandboxPolicy"]["networkAccess"], false);
+                        assert_eq!(params["approvalPolicy"], "on-request");
+                    }
+                }
                 reply(json!({"turn":{"id":"fixture-turn","status":"inProgress"}}));
                 notify(
                     "turn/started",
                     json!({"threadId":thread,"turn":{"id":"fixture-turn"}}),
                 );
+                if matches!(prompt, "Full access fixture" | "Read only fixture") {
+                    notify(
+                        "turn/completed",
+                        json!({"threadId":thread,"turn":{"id":"fixture-turn","status":"completed"}}),
+                    );
+                    continue;
+                }
                 let request = json!({"id":"fixture-approval","method":"item/commandExecution/requestApproval","params":{
                     "threadId":thread,"turnId":"fixture-turn","command":"printf fixture","availableDecisions":["accept","decline"]
                 }});

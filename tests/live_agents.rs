@@ -220,7 +220,9 @@ async fn live_provider() -> anyhow::Result<()> {
                 } => anyhow::bail!(
                     "Agent error (authentication required {auth_required}): {message}"
                 ),
-                Event::Disconnected(reason) => anyhow::bail!("{reason}"),
+                Event::Disconnected(reason) => {
+                    anyhow::bail!("{}", reason.as_deref().unwrap_or("Agent disconnected"))
+                }
                 _ => {}
             }
         }

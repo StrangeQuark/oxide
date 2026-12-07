@@ -2,14 +2,15 @@ use super::{accent, button, dialogs::parse_link, heading, markdown, primary};
 use crate::{
     agents::{
         backend::{Attachment, Command},
-        events::{HistoryItem, Role},
+        events::{HistoryItem, Role, Setting},
     },
     app::{CodexAccount, Dialog, Ide},
     editor, git,
     workspace::Edit,
 };
 use eframe::egui::{
-    self, Align, Button, Frame, Key, Layout, Margin, Panel, RichText, ScrollArea, TextEdit, Ui,
+    self, Align, Button, Frame, Key, Layout, Margin, Modifiers, Panel, RichText, ScrollArea,
+    TextEdit, Ui,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -18,11 +19,10 @@ enum Action {
     Send,
     Stop,
     Connect,
-    Disconnect,
+    CancelSignIn,
     Auth(String),
     TerminalAuth(crate::agents::events::AuthTerminal),
     Setting(String, Value),
-    Version,
     Attach(bool),
     Image,
     Mention(PathBuf),
@@ -34,28 +34,7 @@ enum Action {
 impl Ide {
     pub fn assistant_panel(&mut self, ui: &mut Ui) {
         let mut start = false;
-        let mut needs_codex_account = self.codex_account_needed();
-        ui.horizontal(|ui| {
-            heading(ui, "Assistant");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if button(ui, "×", "Hide assistant").clicked() {
-                    self.prefs.assistant = false;
-                    self.schedule_save();
-                }
-                if !needs_codex_account
-                    && ui.selectable_label(self.history_open, "History").clicked()
-                {
-                    self.history_open = !self.history_open;
-                }
-                if !needs_codex_account
-                    && ui
-                        .add_enabled(self.workspace.is_some(), Button::new("+ New"))
-                        .clicked()
-                {
-                    start = true;
-                }
-            });
-        });
+        let mut needs_codex_account = false;
         ui.horizontal(|ui| {
             let name = self
                 .config
@@ -66,7 +45,8 @@ impl Ide {
             let mut selected = self.agent.clone();
             egui::ComboBox::from_id_salt("agent-selector")
                 .selected_text(name)
-                .width(155.0)
+                .width(100.0)
+                .truncate()
                 .show_ui(ui, |ui| {
                     for spec in &self.config.agents {
                         ui.selectable_value(&mut selected, spec.id.clone(), &spec.name);
@@ -74,7 +54,6 @@ impl Ide {
                 });
             if selected != self.agent {
                 self.agent = selected;
-                needs_codex_account = self.codex_account_needed();
                 self.thread = self
                     .conversations
                     .iter()
@@ -82,40 +61,13 @@ impl Ide {
                     .find(|thread| thread.profile == self.agent)
                     .map(|thread| thread.key);
             }
-            let mut can_sign_out = false;
-            if let Some(spec) = self.config.agents.iter().find(|spec| spec.id == self.agent) {
-                let root = self
-                    .workspace
-                    .as_ref()
-                    .map(|workspace| workspace.root.as_path())
-                    .unwrap_or(std::path::Path::new("/"));
-                let resolved = crate::agents::install::resolve(
-                    &self.config,
-                    &self.locations,
-                    &spec.id,
-                    root,
-                    None,
-                );
-                can_sign_out = matches!(&resolved, Ok((_, true)))
-                    && matches!(self.codex_account, CodexAccount::Ready);
-                let label = match &resolved {
-                    Ok((agent, _))
-                        if agent
-                            .executable
-                            .starts_with(crate::agents::install::managed_root(&self.locations)) =>
-                    {
-                        "Installed"
-                    }
-                    Ok(_) => "Available locally",
-                    Err(_) => "Setup needed",
-                };
-                ui.label(RichText::new(label).weak().small());
+            let native = self.codex_native();
+            needs_codex_account = native && !matches!(self.codex_account, CodexAccount::Ready);
+            if needs_codex_account {
+                return;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if button(ui, "Agents", "Install, update, or remove agents").clicked() {
-                    self.show_dialog(Dialog::Agents);
-                }
-                if can_sign_out
+                if native
                     && ui
                         .add_enabled(
                             !self
@@ -124,7 +76,6 @@ impl Ide {
                                 .any(|thread| thread.native_codex && thread.busy),
                             Button::new("Sign out"),
                         )
-                        .on_hover_text("Sign out of Codex in Oxide")
                         .on_disabled_hover_text("Stop the active Codex turn first")
                         .clicked()
                 {
@@ -132,6 +83,12 @@ impl Ide {
                     self.report(result);
                     needs_codex_account = self.codex_account_needed();
                 }
+                if ui.selectable_label(self.history_open, "History").clicked() {
+                    self.history_open = !self.history_open;
+                }
+                start = ui
+                    .add_enabled(self.workspace.is_some(), Button::new("+ New"))
+                    .clicked();
             });
         });
         if needs_codex_account {
@@ -182,12 +139,6 @@ impl Ide {
         let Some(index) = self.thread_index(key) else {
             return;
         };
-        let spec = self
-            .config
-            .agents
-            .iter()
-            .find(|profile| profile.id == self.conversations[index].profile)
-            .cloned();
         let trusted = self.trusted();
         let mut action = None;
         let workspace = self
@@ -214,43 +165,6 @@ impl Ide {
                     .inner_margin(Margin::symmetric(0, 6)),
             )
             .show(ui, |ui| {
-                if !thread.settings.is_empty() && thread.ready {
-                    ui.horizontal_wrapped(|ui| {
-                        for setting in &thread.settings {
-                            let value = setting
-                                .choices
-                                .iter()
-                                .find(|choice| choice.value == setting.current)
-                                .map_or(setting.label.as_str(), |choice| choice.label.as_str());
-                            egui::ComboBox::from_id_salt((key, &setting.id))
-                                .selected_text(value)
-                                .width(100.0)
-                                .show_ui(ui, |ui| {
-                                    ui.weak(&setting.label);
-                                    for choice in &setting.choices {
-                                        if ui
-                                            .add_enabled(
-                                                !thread.busy,
-                                                Button::selectable(
-                                                    choice.value == setting.current,
-                                                    &choice.label,
-                                                ),
-                                            )
-                                            .on_hover_text(&choice.description)
-                                            .clicked()
-                                        {
-                                            action = Some(Action::Setting(
-                                                setting.id.clone(),
-                                                choice.value.clone(),
-                                            ));
-                                        }
-                                    }
-                                })
-                                .response
-                                .on_hover_text(&setting.description);
-                        }
-                    });
-                }
                 if !thread.attachments.is_empty() {
                     let mut remove = None;
                     ui.horizontal_wrapped(|ui| {
@@ -276,17 +190,22 @@ impl Ide {
                     TextEdit::multiline(&mut thread.prompt)
                         .desired_width(f32::INFINITY)
                         .desired_rows(3)
+                        .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                         .char_limit(48 * 1024)
                         .hint_text("Ask the agent…  @file or /command"),
                 );
                 if focus {
                     response.request_focus();
                 }
-                if response.has_focus()
-                    && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Enter))
-                    && thread.ready
-                    && !thread.busy
-                {
+                let send_enabled = thread.ready && !thread.busy && !thread.prompt.trim().is_empty();
+                if response.has_focus() && ui.input_mut(|input| {
+                    let count = input.events.len();
+                    input.events.retain(|event| !matches!(event,
+                        egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
+                            if modifiers.is_none() || modifiers.matches_exact(Modifiers::COMMAND)
+                    ));
+                    count != input.events.len()
+                }) && send_enabled {
                     action = Some(Action::Send);
                 }
                 if let Some(query) = thread
@@ -340,103 +259,62 @@ impl Ide {
                         }
                     });
                 }
-                ui.horizontal(|ui| {
-                    ui.menu_button("Attach", |ui| {
-                        if ui
-                            .add_enabled(editor_active, Button::new("Active file"))
-                            .clicked()
+                let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                    if thread.busy {
+                        if ui.button("Stop").clicked() {
+                            action = Some(Action::Stop);
+                        }
+                    } else if !thread.online {
+                        if primary(ui, if trusted { "Connect" } else { "Trust workspace" }).clicked() {
+                            action = Some(Action::Connect);
+                        }
+                    } else if ui.add_enabled(send_enabled, Button::new("Send"))
+                        .on_hover_text("Enter to send · Shift+Enter for a new line")
+                        .clicked()
+                    {
+                        action = Some(Action::Send);
+                    }
+
+                    if thread.ready {
+                        let is_model_setting = |setting: &Setting| {
+                            matches!(setting.category.as_str(), "model" | "thought_level")
+                        };
+                        for setting in thread.settings.iter().rev()
+                            .filter(|setting| is_model_setting(setting))
+                            .chain(thread.settings.iter().rev().filter(|setting| !is_model_setting(setting)))
                         {
+                            if let Some(setting_action) = setting_picker(ui, key, setting, !thread.busy) {
+                                action = Some(setting_action);
+                            }
+                        }
+                    }
+
+                    ui.menu_button("+", |ui| {
+                        if ui.add_enabled(editor_active, Button::new("Active file")).clicked() {
                             action = Some(Action::Attach(false));
                             ui.close();
                         }
-                        if ui
-                            .add_enabled(selection, Button::new("Editor selection"))
-                            .clicked()
-                        {
+                        if ui.add_enabled(selection, Button::new("Editor selection")).clicked() {
                             action = Some(Action::Attach(true));
                             ui.close();
                         }
                         let image = thread.capabilities.as_ref().is_some_and(|caps| caps.image);
-                        if ui
-                            .add_enabled(image, Button::new("Image…"))
-                            .on_hover_text(if image {
-                                "Attach a PNG or JPEG"
-                            } else {
-                                "The agent must advertise image support"
-                            })
-                            .clicked()
-                        {
+                        if ui.add_enabled(image, Button::new("Image…")).clicked() {
                             action = Some(Action::Image);
                             ui.close();
                         }
-                    });
-                    if thread.busy {
-                        ui.spinner();
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if thread.busy {
-                            if ui.button("Stop").clicked() {
-                                action = Some(Action::Stop);
-                            }
-                        } else if !thread.ready && !thread.online {
-                            if primary(
-                                ui,
-                                if trusted {
-                                    "Connect"
-                                } else {
-                                    "Trust workspace"
-                                },
-                            )
-                            .clicked()
-                            {
-                                action = Some(Action::Connect);
-                            }
-                        } else if ui
-                            .add_enabled(
-                                thread.ready && !thread.prompt.trim().is_empty(),
-                                Button::new("Send"),
-                            )
-                            .on_hover_text("Ctrl+Enter")
-                            .clicked()
-                        {
-                            action = Some(Action::Send);
-                        }
-                    });
+                    }).response.on_hover_text("Add attachment");
                 });
             });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(&thread.status)
-                    .small()
-                    .color(if thread.auth_required {
-                        ui.visuals().warn_fg_color
-                    } else {
-                        ui.visuals().weak_text_color()
-                    }),
-            );
-            if !thread.version.is_empty() {
-                ui.weak(RichText::new(&thread.version).small());
-            }
-            if thread.ready
-                && let Some(caps) = &thread.capabilities
-            {
-                let hint = if caps.embedded {
-                    "File attachments use ACP embedded resources."
-                } else {
-                    "File attachments use text blocks."
-                };
-                ui.label(
-                    RichText::new(if caps.image {
-                        "Images supported"
-                    } else {
-                        "Text context"
-                    })
-                    .small()
-                    .weak(),
-                )
-                .on_hover_text(hint);
-            }
-        });
+        if let Some(error) = &thread.error {
+            let color = if thread.auth_required {
+                ui.visuals().warn_fg_color
+            } else {
+                ui.visuals().error_fg_color
+            };
+            ui.colored_label(color, error);
+        }
         if !thread.native_codex
             && thread.online
             && !thread.signing_in
@@ -457,46 +335,14 @@ impl Ide {
                 }
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            if thread.online
-                && !thread.busy
-                && button(
-                    ui,
-                    if thread.signing_in {
-                        "Cancel sign-in"
-                    } else {
-                        "Disconnect"
-                    },
-                    "Stop this agent process",
-                )
-                .clicked()
-            {
-                action = Some(Action::Disconnect);
-            }
-            if !thread.online
-                && spec.is_some()
-                && trusted
-                && button(
-                    ui,
-                    "Check version",
-                    "Run the installed agent’s version command",
-                )
-                .clicked()
-            {
-                action = Some(Action::Version);
-            }
-            let documentation = if thread.native_codex {
-                Some("https://learn.chatgpt.com/docs/app-server")
-            } else {
-                spec.as_ref()
-                    .and_then(|profile| profile.documentation.as_deref())
-            };
-            if let Some(doc) = documentation
-                && ui.link("Agent setup").clicked()
-            {
-                action = Some(Action::Link(doc.to_owned()));
-            }
-        });
+        if thread.signing_in {
+            ui.horizontal(|ui| {
+                ui.label("Waiting for sign-in…");
+                if ui.button("Cancel sign-in").clicked() {
+                    action = Some(Action::CancelSignIn);
+                }
+            });
+        }
 
         ScrollArea::vertical().id_salt(("transcript", key)).auto_shrink([false, false])
             .stick_to_bottom(true).show(ui, |ui| {
@@ -521,10 +367,6 @@ impl Ide {
                             } else { render_message(ui, &message.text, &mut action); }
                         });
                     });
-                }
-                if thread.transcript.messages.is_empty() && !thread.busy {
-                    ui.add_space(9.0);
-                    ui.weak("Messages, tool activity, and change reviews appear here.");
                 }
                 if let Some(plan) = thread.transcript.plan.as_array().filter(|items| !items.is_empty()) {
                     egui::CollapsingHeader::new("Plan").default_open(true).show(ui, |ui| {
@@ -623,15 +465,10 @@ impl Ide {
                     let result = self.connect(key);
                     self.report(result);
                 }
-                Action::Disconnect => self.manager.close(key),
+                Action::CancelSignIn => self.manager.close(key),
                 Action::Auth(id) => self.authenticate_agent(key, id),
                 Action::TerminalAuth(method) => self.show_dialog(Dialog::Auth { key, method }),
                 Action::Setting(id, value) => self.send_agent(key, Command::Setting { id, value }),
-                Action::Version => {
-                    if let Some(spec) = spec {
-                        self.agent_version(spec);
-                    }
-                }
                 Action::Attach(selection) => {
                     let result = self.attach_editor(key, selection);
                     self.report(result);
@@ -855,6 +692,40 @@ impl Ide {
             self.fail("Unsupported link");
         }
     }
+}
+
+fn setting_picker(ui: &mut Ui, key: u64, setting: &Setting, enabled: bool) -> Option<Action> {
+    let width = match setting.category.as_str() {
+        "model" => 94.0,
+        "thought_level" => 54.0,
+        _ => 100.0,
+    };
+    if ui.available_size_before_wrap().x < width {
+        ui.end_row();
+    }
+    let label = setting
+        .choices
+        .iter()
+        .find(|choice| choice.value == setting.current)
+        .map_or(setting.label.as_str(), |choice| choice.label.as_str());
+    ui.add_enabled_ui(enabled, |ui| {
+        egui::ComboBox::from_id_salt((key, &setting.id))
+            .selected_text(label)
+            .width(width)
+            .truncate()
+            .show_ui(ui, |ui| {
+                ui.weak(&setting.label);
+                setting.choices.iter().find_map(|choice| {
+                    ui.selectable_label(choice.value == setting.current, &choice.label)
+                        .on_hover_text(&choice.description)
+                        .clicked()
+                        .then(|| Action::Setting(setting.id.clone(), choice.value.clone()))
+                })
+            })
+    })
+    .inner
+    .inner
+    .flatten()
 }
 
 fn render_message(ui: &mut Ui, text: &str, action: &mut Option<Action>) {

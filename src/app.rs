@@ -47,7 +47,6 @@ pub enum Task {
     Folder(Option<PathBuf>),
     Image(u64, Result<Option<Attachment>>),
     Metrics(diagnostics::Metrics),
-    Notify(Result<String>),
     AgentChange(Result<()>),
     AgentUpdates(Vec<install::Release>),
     #[cfg(target_os = "linux")]
@@ -977,7 +976,7 @@ impl Ide {
                 if install::for_profile(&self.config, &profile).is_some() && native != Some(false) {
                     self.show_dialog(Dialog::InstallAgent(profile));
                 } else {
-                    self.conversations[index].status = error.to_string();
+                    self.conversations[index].error = Some(error.to_string());
                     return Err(error);
                 }
                 return Ok(());
@@ -1008,7 +1007,7 @@ impl Ide {
         );
         if result.is_ok() {
             thread.native_codex = native;
-            thread.status = "Starting agent…".into();
+            thread.error = None;
             thread.online = true;
         }
         result
@@ -1158,7 +1157,7 @@ impl Ide {
                 if let Some(index) = self.thread_index(key) {
                     let thread = &mut self.conversations[index];
                     thread.signing_in = true;
-                    thread.status = "Signing in…".into();
+                    thread.error = None;
                 }
             }
             Err(error) => self.fail(error),
@@ -1366,7 +1365,7 @@ impl Ide {
         thread.prompt.clear();
         thread.attachments.clear();
         thread.busy = true;
-        thread.status = "Sending…".into();
+        thread.error = None;
         self.focus_prompt = true;
         Ok(())
     }
@@ -1506,7 +1505,6 @@ impl Ide {
         match event {
             Event::OpenLogin(url) => {
                 if self.trusted() && self.conversations[index].signing_in {
-                    self.conversations[index].status = "Complete sign-in in your browser…".into();
                     self.open_browser(url);
                 }
             }
@@ -1703,10 +1701,6 @@ impl Ide {
                     self.ctx.request_repaint_after(Duration::from_secs(3));
                 }
             }
-            Task::Notify(result) => match result {
-                Ok(message) => self.status = message,
-                Err(error) => self.fail(error),
-            },
             #[cfg(target_os = "linux")]
             Task::Browser(result) => self.report(result),
         }
@@ -1739,45 +1733,6 @@ impl Ide {
         );
         #[cfg(not(target_os = "linux"))]
         self.ctx.open_url(egui::OpenUrl::new_tab(url));
-    }
-
-    pub fn agent_version(&self, spec: config::AgentSpec) {
-        let Ok(workspace) = self.workspace() else {
-            return;
-        };
-        if !self.trusted() {
-            return;
-        }
-        let root = workspace.root.clone();
-        self.job(
-            async move {
-                let result = async {
-                    let executable = spec.executable_path(&root)?;
-                    let output = crate::process::capture(
-                        tokio::process::Command::new(executable)
-                            .current_dir(root)
-                            .env_clear()
-                            .envs(config::baseline_env())
-                            .arg("--version"),
-                        8192,
-                        Duration::from_secs(5),
-                        CancellationToken::new(),
-                    )
-                    .await?;
-                    if !output.success {
-                        bail!("{} did not report a version", spec.name);
-                    }
-                    Ok(String::from_utf8_lossy(&output.stdout)
-                        .trim()
-                        .chars()
-                        .take(180)
-                        .collect())
-                }
-                .await;
-                Task::Notify(result)
-            },
-            false,
-        );
     }
 
     fn refresh(&mut self) {
