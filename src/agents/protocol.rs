@@ -51,7 +51,7 @@ impl AgentBackend for AcpBackend {
             let events = handle.events.clone();
             let status = match run(launch, handle).await {
                 Ok(status) => status,
-                Err(error) => format!("{error:#}"),
+                Err(error) => Some(format!("{error:#}")),
             };
             events.send(Event::Disconnected(status)).await;
         })
@@ -131,7 +131,7 @@ impl Shared {
     }
 }
 
-async fn run(launch: Launch, handle: Handle) -> Result<String> {
+async fn run(launch: Launch, handle: Handle) -> Result<Option<String>> {
     let executable = launch.spec.executable_path(&launch.workspace.root)?;
     let cwd = launch
         .workspace
@@ -556,6 +556,7 @@ async fn run(launch: Launch, handle: Handle) -> Result<String> {
             let _ = tokio::time::timeout(Duration::from_millis(1100), &mut connection).await;
         }
     }
+    let intentional = handle.cancel.is_cancelled() || life.is_cancelled();
     life.cancel();
     shared.terminals.lock().unwrap().clear();
     let exit = child.try_wait().ok().flatten();
@@ -568,8 +569,8 @@ async fn run(launch: Launch, handle: Handle) -> Result<String> {
         .and_then(Result::ok)
         .unwrap_or_default();
     stderr_task.abort();
-    if handle.cancel.is_cancelled() {
-        return Ok("Disconnected".into());
+    if intentional {
+        return Ok(None);
     }
     if status.is_empty() {
         status = "Agent connection closed".into();
@@ -580,7 +581,7 @@ async fn run(launch: Launch, handle: Handle) -> Result<String> {
     if stderr > 0 {
         status.push_str(&format!(" · {stderr} stderr bytes withheld"));
     }
-    Ok(status)
+    Ok(Some(status))
 }
 
 async fn create_terminal(
@@ -734,7 +735,8 @@ async fn drive(
                     let _ = tokio::time::timeout(Duration::from_secs(2),
                         cx.send_request(CloseSessionRequest::new(id)).block_task()).await;
                 }
-                return Err(acp::Error::request_cancelled().data("Agent disconnected after being idle"));
+                shared.life.cancel();
+                return Ok(());
             }
         };
         let Some(command) = command else {

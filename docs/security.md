@@ -6,7 +6,7 @@ Oxide requires a trust decision before launching a coding agent or running Git a
 
 Oxide displays the permission options supplied by the agent and sends the chosen option ID. Separately, an ACP `terminal/create` call requires user approval of the executable, argument array, working directory, and environment overrides. Oxide uses argument arrays and does not interpolate commands into a shell. A command that explicitly invokes a shell is displayed as such.
 
-Use the agent's advertised modes to choose the intended access. ACP profiles start with the agent's native defaults. Native Codex starts with workspace write access, sandboxed network access disabled, and on-request approval. Each local turn can use the read-only mode instead. Output content cannot start a command, fetch a remote image, install software, or change settings on its own. External HTTP(S) links require a separate confirmation, with the Codex sign-in URL handled by the explicit sign-in action.
+Use the agent's advertised modes to choose the intended access. ACP profiles start with the agent's native defaults. Native Codex starts with workspace write access, sandboxed network access disabled, and on-request approval. The composer also offers **Read only** and **Full access**. Full access allows Codex to run commands with your operating-system account's file and network permissions without Codex approval prompts. You choose it explicitly for the current connection. Output content cannot start a command, fetch a remote image, install software, or change settings on its own. External HTTP(S) links require a separate confirmation, with the Codex sign-in URL handled by the explicit sign-in action.
 
 ## Files and processes
 

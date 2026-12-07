@@ -169,5 +169,5 @@ pub enum Event {
         message: String,
         auth_required: bool,
     },
-    Disconnected(String),
+    Disconnected(Option<String>),
 }

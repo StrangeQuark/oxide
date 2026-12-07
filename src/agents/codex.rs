@@ -37,7 +37,7 @@ impl AgentBackend for CodexBackend {
                     if let Some(ready) = ready {
                         events.send(Event::CodexAccount(ready)).await;
                     }
-                    "Codex disconnected".into()
+                    None
                 }
                 Err(error) if mode != CodexMode::Conversation => {
                     events
@@ -46,9 +46,9 @@ impl AgentBackend for CodexBackend {
                             auth_required: false,
                         })
                         .await;
-                    "Codex disconnected".into()
+                    None
                 }
-                Err(error) => format!("Codex disconnected · {error}"),
+                Err(error) => Some(error.to_string()),
             };
             events.send(Event::Disconnected(reason)).await;
         })
@@ -820,10 +820,19 @@ async fn prompt(
     wire.starting_turn = true;
     wire.images = images;
     wire.streamed.clear();
+    let (approval, sandbox) = match config.access {
+        Access::ReadOnly => (
+            "on-request",
+            json!({"type":"readOnly","networkAccess":false}),
+        ),
+        Access::WorkspaceWrite => (
+            "on-request",
+            json!({"type":"workspaceWrite","writableRoots":[launch.workspace.root],"networkAccess":false}),
+        ),
+        Access::Full => ("never", json!({"type":"dangerFullAccess"})),
+    };
     let mut params = json!({"threadId":wire.thread,"input":input,"cwd":launch.workspace.root,
-        "approvalPolicy":"on-request","sandboxPolicy":if config.read_only {
-            json!({"type":"readOnly","networkAccess":false})
-        } else { json!({"type":"workspaceWrite","writableRoots":[launch.workspace.root],"networkAccess":false}) }
+        "approvalPolicy":approval,"sandboxPolicy":sandbox
     });
     if let Some(model) = &config.model {
         params["model"] = json!(model);
@@ -889,11 +898,19 @@ async fn history(wire: &mut Wire, launch: &Launch, cursor: Option<String>) -> Re
 }
 
 #[derive(Default)]
+enum Access {
+    ReadOnly,
+    #[default]
+    WorkspaceWrite,
+    Full,
+}
+
+#[derive(Default)]
 struct Settings {
     model: Option<String>,
     effort: Option<String>,
     models: Vec<Value>,
-    read_only: bool,
+    access: Access,
 }
 
 impl Settings {
@@ -946,8 +963,13 @@ impl Settings {
                 );
                 self.effort = value.as_str().map(str::to_owned);
             }
-            "mode" if value == "read-only" || value == "workspace-write" => {
-                self.read_only = value == "read-only"
+            "mode" => {
+                self.access = match value.as_str() {
+                    Some("read-only") => Access::ReadOnly,
+                    Some("workspace-write") => Access::WorkspaceWrite,
+                    Some("full-access") => Access::Full,
+                    _ => bail!("Unknown Codex access mode"),
+                }
             }
             _ => bail!("Unknown Codex setting"),
         }
@@ -965,15 +987,18 @@ impl Settings {
             label: "Access".into(),
             description: "Codex workspace access".into(),
             category: "mode".into(),
-            current: json!(if self.read_only {
-                "read-only"
-            } else {
-                "workspace-write"
+            current: json!(match self.access {
+                Access::ReadOnly => "read-only",
+                Access::WorkspaceWrite => "workspace-write",
+                Access::Full => "full-access",
             }),
-            choices: vec![
-                choice("workspace-write".into(), "Workspace write".into()),
-                choice("read-only".into(), "Read only".into()),
-            ],
+            choices: [
+                ("read-only", "Read only", "Read files with sandboxed network access disabled"),
+                ("workspace-write", "Workspace write", "Edit the workspace and ask before escalating access"),
+                ("full-access", "Full access", "Use your account’s filesystem and network access without Codex approval prompts"),
+            ].into_iter().map(|(id, label, description)| Choice {
+                value: json!(id), label: label.into(), description: description.into(),
+            }).collect(),
         }];
         for (id, label, current, options) in [
             (

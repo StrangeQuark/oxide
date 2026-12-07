@@ -228,13 +228,13 @@ executable = "$fixture"
 SETTINGS
 start "$state" "$project"
 sleep .55
-click 1197 57
+click 1210 58
 sleep .4
 for i in $(seq 1 5); do
     press ctrl+shift+a
     sleep .1
     type_text "flood $i"
-    press ctrl+Return
+    press Return
     for _ in $(seq 1 60); do
         if [[ -s "$state/conversations.json" ]] &&
             rg -q "stream-end-$i" "$state/conversations.json"; then break; fi
@@ -248,16 +248,16 @@ for i in $(seq 1 5); do
     if [[ "$i" == 1 ]]; then sample agent-first-stream; fi
 done
 sample agent-repeated-stream
-click 1057 87
+click 1000 58
 sleep .24
-click 954 144
+click 973 116
 sleep .20
-click 1197 57
+click 1210 58
 sleep .4
 press ctrl+shift+a
 sleep .1
 type_text "second-profile-check"
-press ctrl+Return
+press Return
 for _ in $(seq 1 60); do
     if rg -q 'second-profile-check' "$state/conversations.json"; then break; fi
     sleep .1
@@ -265,22 +265,22 @@ done
 rg -q 'second-profile-check' "$state/conversations.json"
 rg -q '"agent":"claude"' "$state/conversations.json"
 for _ in $(seq 1 4); do
-    click 1057 87
+    click 1000 58
     sleep .15
-    click 954 116
+    click 973 88
     sleep .14
-    click 1057 87
+    click 1000 58
     sleep .15
-    click 954 144
+    click 973 116
     sleep .14
 done
 sample agent-profile-switches
 stop
 start "$state" "$project"
 sleep .5
-click 1257 57
+click 1272 58
 sleep .25
-click 965 131
+click 965 116
 for _ in $(seq 1 60); do
     if rg -q 'Replay reply' "$state/conversations.json"; then break; fi
     sleep .1

@@ -84,11 +84,10 @@ pub struct Conversation {
     pub session: Option<String>,
     pub native_codex: bool,
     pub signing_in: bool,
-    pub version: String,
     pub capabilities: Option<Capabilities>,
     pub auth: Vec<Auth>,
     pub settings: Vec<Setting>,
-    pub status: String,
+    pub error: Option<String>,
     pub online: bool,
     pub ready: bool,
     pub busy: bool,
@@ -115,11 +114,10 @@ impl Conversation {
             session: entry.map(|entry| entry.id.clone()),
             native_codex: entry.is_some_and(|entry| entry.native_codex),
             signing_in: false,
-            version: String::new(),
             capabilities: None,
             auth: Vec::new(),
             settings: Vec::new(),
-            status: "Disconnected".into(),
+            error: None,
             online: false,
             ready: false,
             busy: false,
@@ -173,15 +171,12 @@ impl Conversation {
             Event::Process(pid) => self.pid = Some(pid),
             Event::OpenLogin(_) | Event::CodexFinishingSignIn | Event::CodexAccount(_) => {}
             Event::Connected {
-                version,
-                capabilities,
-                auth,
+                capabilities, auth, ..
             } => {
-                self.version = version;
                 self.capabilities = Some(capabilities);
                 self.auth = auth;
                 self.online = true;
-                self.status = "Opening session…".into();
+                self.error = None;
             }
             Event::Ready {
                 id,
@@ -192,7 +187,7 @@ impl Conversation {
                 self.ready = true;
                 self.auth_required = false;
                 self.signing_in = false;
-                self.status = "Ready".into();
+                self.error = None;
                 if !settings.is_empty() {
                     self.settings = settings;
                 }
@@ -204,7 +199,7 @@ impl Conversation {
             Event::Update(update) => self.apply_update(update),
             Event::PromptStarted(text) => {
                 self.busy = true;
-                self.status = "Working…".into();
+                self.error = None;
                 if self.title == "New conversation" {
                     self.title = text
                         .lines()
@@ -229,10 +224,7 @@ impl Conversation {
                 self.changes.clear();
                 self.terminals.clear();
             }
-            Event::PromptFinished(reason) => {
-                self.busy = false;
-                self.status = reason;
-            }
+            Event::PromptFinished(_) => self.busy = false,
             Event::Error {
                 message,
                 auth_required,
@@ -244,7 +236,7 @@ impl Conversation {
                 if auth_required {
                     self.ready = false;
                 }
-                self.status = message;
+                self.error = Some(message);
             }
             Event::Disconnected(reason) => {
                 self.online = false;
@@ -252,7 +244,7 @@ impl Conversation {
                 self.ready = false;
                 self.busy = false;
                 self.pid = None;
-                self.status = reason;
+                self.error = reason;
                 self.replay = None;
             }
             Event::Wrote(edit) => {

@@ -85,7 +85,7 @@ impl Harness {
                 panic!("unexpected ACP error: {message}");
             }
             if let Event::Disconnected(reason) = event {
-                panic!("unexpected disconnect: {reason}");
+                panic!("unexpected disconnect: {reason:?}");
             }
         }
     }
@@ -100,7 +100,7 @@ impl Harness {
                     text.push_str(&chunk.text)
                 }
                 (id, Event::PromptFinished(_)) if id == key => return text,
-                (_, Event::Disconnected(reason)) => panic!("unexpected disconnect: {reason}"),
+                (_, Event::Disconnected(reason)) => panic!("unexpected disconnect: {reason:?}"),
                 (_, Event::Error { message, .. }) => panic!("unexpected error: {message}"),
                 _ => {}
             }
@@ -250,7 +250,8 @@ async fn callback_permissions_forms_fs_and_terminal_lifecycle() {
             }
             Event::TerminalLog { output, exit, .. } => log = Some((output, exit)),
             Event::PromptFinished(_) => break,
-            Event::Disconnected(error) | Event::Error { message: error, .. } => panic!("{error}"),
+            Event::Disconnected(reason) => panic!("unexpected disconnect: {reason:?}"),
+            Event::Error { message, .. } => panic!("{message}"),
             _ => {}
         }
     }
