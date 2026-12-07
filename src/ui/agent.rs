@@ -4,7 +4,7 @@ use crate::{
         backend::{Attachment, Command},
         events::{HistoryItem, Role},
     },
-    app::{Dialog, Ide},
+    app::{CodexAccount, Dialog, Ide},
     editor, git,
     workspace::Edit,
 };
@@ -34,6 +34,7 @@ enum Action {
 impl Ide {
     pub fn assistant_panel(&mut self, ui: &mut Ui) {
         let mut start = false;
+        let mut needs_codex_account = self.codex_account_needed();
         ui.horizontal(|ui| {
             heading(ui, "Assistant");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -41,12 +42,15 @@ impl Ide {
                     self.prefs.assistant = false;
                     self.schedule_save();
                 }
-                if ui.selectable_label(self.history_open, "History").clicked() {
+                if !needs_codex_account
+                    && ui.selectable_label(self.history_open, "History").clicked()
+                {
                     self.history_open = !self.history_open;
                 }
-                if ui
-                    .add_enabled(self.workspace.is_some(), Button::new("+ New"))
-                    .clicked()
+                if !needs_codex_account
+                    && ui
+                        .add_enabled(self.workspace.is_some(), Button::new("+ New"))
+                        .clicked()
                 {
                     start = true;
                 }
@@ -70,6 +74,7 @@ impl Ide {
                 });
             if selected != self.agent {
                 self.agent = selected;
+                needs_codex_account = self.codex_account_needed();
                 self.thread = self
                     .conversations
                     .iter()
@@ -77,22 +82,63 @@ impl Ide {
                     .find(|thread| thread.profile == self.agent)
                     .map(|thread| thread.key);
             }
+            let mut can_sign_out = false;
             if let Some(spec) = self.config.agents.iter().find(|spec| spec.id == self.agent) {
-                let installed = self
+                let root = self
                     .workspace
                     .as_ref()
-                    .is_some_and(|workspace| spec.executable_path(&workspace.root).is_ok());
-                ui.label(
-                    RichText::new(if installed {
-                        "Installed"
-                    } else {
-                        "Local agent"
-                    })
-                    .weak()
-                    .small(),
+                    .map(|workspace| workspace.root.as_path())
+                    .unwrap_or(std::path::Path::new("/"));
+                let resolved = crate::agents::install::resolve(
+                    &self.config,
+                    &self.locations,
+                    &spec.id,
+                    root,
+                    None,
                 );
+                can_sign_out = matches!(&resolved, Ok((_, true)))
+                    && matches!(self.codex_account, CodexAccount::Ready);
+                let label = match &resolved {
+                    Ok((agent, _))
+                        if agent
+                            .executable
+                            .starts_with(crate::agents::install::managed_root(&self.locations)) =>
+                    {
+                        "Installed"
+                    }
+                    Ok(_) => "Available locally",
+                    Err(_) => "Setup needed",
+                };
+                ui.label(RichText::new(label).weak().small());
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, "Agents", "Install, update, or remove agents").clicked() {
+                    self.show_dialog(Dialog::Agents);
+                }
+                if can_sign_out
+                    && ui
+                        .add_enabled(
+                            !self
+                                .conversations
+                                .iter()
+                                .any(|thread| thread.native_codex && thread.busy),
+                            Button::new("Sign out"),
+                        )
+                        .on_hover_text("Sign out of Codex in Oxide")
+                        .on_disabled_hover_text("Stop the active Codex turn first")
+                        .clicked()
+                {
+                    let result = self.sign_out_codex();
+                    self.report(result);
+                    needs_codex_account = self.codex_account_needed();
+                }
+            });
         });
+        if needs_codex_account {
+            ui.separator();
+            self.codex_account_panel(ui);
+            return;
+        }
         if start {
             let result = self.new_conversation(None);
             self.report(result);
@@ -391,7 +437,11 @@ impl Ide {
                 .on_hover_text(hint);
             }
         });
-        if thread.auth_required || (!thread.ready && thread.online && !thread.auth.is_empty()) {
+        if !thread.native_codex
+            && thread.online
+            && !thread.signing_in
+            && (thread.auth_required || !thread.ready)
+        {
             ui.horizontal_wrapped(|ui| {
                 for method in &thread.auth {
                     if ui
@@ -410,7 +460,16 @@ impl Ide {
         ui.horizontal_wrapped(|ui| {
             if thread.online
                 && !thread.busy
-                && button(ui, "Disconnect", "Stop this agent process").clicked()
+                && button(
+                    ui,
+                    if thread.signing_in {
+                        "Cancel sign-in"
+                    } else {
+                        "Disconnect"
+                    },
+                    "Stop this agent process",
+                )
+                .clicked()
             {
                 action = Some(Action::Disconnect);
             }
@@ -426,12 +485,16 @@ impl Ide {
             {
                 action = Some(Action::Version);
             }
-            if let Some(doc) = spec
-                .as_ref()
-                .and_then(|profile| profile.documentation.as_ref())
+            let documentation = if thread.native_codex {
+                Some("https://learn.chatgpt.com/docs/app-server")
+            } else {
+                spec.as_ref()
+                    .and_then(|profile| profile.documentation.as_deref())
+            };
+            if let Some(doc) = documentation
                 && ui.link("Agent setup").clicked()
             {
-                action = Some(Action::Link(doc.clone()));
+                action = Some(Action::Link(doc.to_owned()));
             }
         });
 
@@ -561,7 +624,7 @@ impl Ide {
                     self.report(result);
                 }
                 Action::Disconnect => self.manager.close(key),
-                Action::Auth(id) => self.send_agent(key, Command::Authenticate(id)),
+                Action::Auth(id) => self.authenticate_agent(key, id),
                 Action::TerminalAuth(method) => self.show_dialog(Dialog::Auth { key, method }),
                 Action::Setting(id, value) => self.send_agent(key, Command::Setting { id, value }),
                 Action::Version => {
@@ -608,6 +671,53 @@ impl Ide {
         }
     }
 
+    fn codex_account_panel(&mut self, ui: &mut Ui) {
+        if matches!(self.codex_account, CodexAccount::Unchecked) {
+            self.check_codex_account(false);
+        }
+        ui.add_space(15.0);
+        ui.label(RichText::new("Connect Codex").strong().size(19.0));
+        match &self.codex_account {
+            CodexAccount::Checking(_) => {
+                ui.label("Checking your Codex account…");
+            }
+            CodexAccount::StartingSignIn(_) => {
+                ui.label("Starting ChatGPT sign-in…");
+                if ui.button("Cancel sign-in").clicked() {
+                    self.cancel_codex_sign_in();
+                }
+            }
+            CodexAccount::PreparingSignOut | CodexAccount::SigningOut(_) => {
+                ui.label("Signing out of Codex…");
+            }
+            CodexAccount::Browser(_, url) => {
+                let url = url.clone();
+                ui.label("Waiting for sign-in…");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open browser again").clicked() {
+                        self.open_browser(url);
+                    }
+                    if ui.button("Cancel sign-in").clicked() {
+                        self.cancel_codex_sign_in();
+                    }
+                });
+            }
+            CodexAccount::FinishingSignIn(_) => {
+                ui.label("Finishing sign-in…");
+            }
+            CodexAccount::NeedsSignIn(error) => {
+                if let Some(error) = error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                ui.label("Use your ChatGPT account to connect Codex.");
+                if primary(ui, "Sign in with ChatGPT").clicked() {
+                    self.check_codex_account(true);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn assistant_empty(&mut self, ui: &mut Ui) {
         ui.add_space(15.0);
         ui.label(RichText::new("Start a conversation").strong().size(19.0));
@@ -619,17 +729,25 @@ impl Ide {
                 .agents
                 .iter()
                 .find(|profile| profile.id == self.agent)
+                && crate::agents::install::resolve(
+                    &self.config,
+                    &self.locations,
+                    &profile.id,
+                    &workspace.root,
+                    None,
+                )
+                .is_err()
             {
-                ui.weak(format!(
-                    "{} · {}",
-                    profile.name,
-                    profile.executable.display()
-                ));
-                if profile.executable_path(&workspace.root).is_err() {
-                    ui.label("Install the agent and make its executable available on PATH.");
-                    if ui.link("Installation and sign-in").clicked() {
-                        docs.clone_from(&profile.documentation);
+                if crate::agents::install::for_profile(&self.config, &profile.id).is_some() {
+                    ui.label("Install this agent to start a conversation.");
+                    if primary(ui, "Install agent…").clicked() {
+                        self.show_dialog(Dialog::InstallAgent(self.agent.clone()));
                     }
+                    return;
+                }
+                ui.label("Install the agent and make its executable available on PATH.");
+                if ui.link("Installation and sign-in").clicked() {
+                    docs.clone_from(&profile.documentation);
                 }
             }
             if let Some(docs) = docs {
@@ -645,7 +763,10 @@ impl Ide {
                 self.show_dialog(Dialog::Trust);
             }
         } else {
-            ui.weak("Open a workspace to run a local coding agent.");
+            ui.weak("Choose an agent and open a workspace to start.");
+            if primary(ui, "Choose an agent").clicked() {
+                self.show_dialog(Dialog::Agents);
+            }
         }
     }
 

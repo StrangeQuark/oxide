@@ -249,6 +249,10 @@ impl Ide {
                     self.style();
                     changed = true;
                 }
+                if ui.button("Agents").clicked() {
+                    self.show_dialog(Dialog::Agents);
+                    ui.close();
+                }
                 if ui.button("Diagnostics").clicked() {
                     self.diagnostics = true;
                     ui.close();

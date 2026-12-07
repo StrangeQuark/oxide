@@ -82,6 +82,8 @@ pub struct Conversation {
     pub profile: String,
     pub title: String,
     pub session: Option<String>,
+    pub native_codex: bool,
+    pub signing_in: bool,
     pub version: String,
     pub capabilities: Option<Capabilities>,
     pub auth: Vec<Auth>,
@@ -111,6 +113,8 @@ impl Conversation {
             profile,
             title: entry.map_or_else(|| "New conversation".into(), |entry| entry.title.clone()),
             session: entry.map(|entry| entry.id.clone()),
+            native_codex: entry.is_some_and(|entry| entry.native_codex),
+            signing_in: false,
             version: String::new(),
             capabilities: None,
             auth: Vec::new(),
@@ -153,6 +157,7 @@ impl Conversation {
                 || previous.is_some_and(|entry| entry.resumable),
                 |caps| caps.load,
             ),
+            native_codex: self.native_codex,
             messages: self
                 .transcript
                 .messages
@@ -166,6 +171,7 @@ impl Conversation {
     pub fn apply(&mut self, event: Event) {
         match event {
             Event::Process(pid) => self.pid = Some(pid),
+            Event::OpenLogin(_) | Event::CodexFinishingSignIn | Event::CodexAccount(_) => {}
             Event::Connected {
                 version,
                 capabilities,
@@ -185,6 +191,7 @@ impl Conversation {
                 self.session = Some(id);
                 self.ready = true;
                 self.auth_required = false;
+                self.signing_in = false;
                 self.status = "Ready".into();
                 if !settings.is_empty() {
                     self.settings = settings;
@@ -233,6 +240,7 @@ impl Conversation {
                 self.replay = None;
                 self.busy = false;
                 self.auth_required = auth_required;
+                self.signing_in = false;
                 if auth_required {
                     self.ready = false;
                 }
@@ -240,6 +248,7 @@ impl Conversation {
             }
             Event::Disconnected(reason) => {
                 self.online = false;
+                self.signing_in = false;
                 self.ready = false;
                 self.busy = false;
                 self.pid = None;

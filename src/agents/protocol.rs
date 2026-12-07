@@ -800,6 +800,7 @@ async fn drive(
                                 id: item.session_id.0.to_string(),
                                 title: item.title.unwrap_or_else(|| "Conversation".into()),
                                 resumable: load,
+                                native_codex: false,
                                 messages: Default::default(),
                             })
                             .collect();

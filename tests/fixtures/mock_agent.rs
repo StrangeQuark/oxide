@@ -1,5 +1,6 @@
 //! Deterministic ACP v1 fixture. Raw JSON lets tests exercise malformed and
 //! forward-compatible messages as well as conventional provider responses.
+mod mock_codex;
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Write},
@@ -448,6 +449,9 @@ fn permission(session: &str) -> Value {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--native-codex") {
+        return mock_codex::run();
+    }
     if args.iter().any(|arg| arg == "--version") {
         println!("oxide-fixture 1.0.0");
         return;

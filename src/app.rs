@@ -1,7 +1,9 @@
 use crate::{
     agents::{
+        CodexMode,
         backend::{Attachment, Command, Launch},
         events::{AuthTerminal, Event, HistoryItem, Question},
+        install,
         manager::AgentManager,
         session::Conversation,
     },
@@ -19,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -46,11 +48,19 @@ pub enum Task {
     Image(u64, Result<Option<Attachment>>),
     Metrics(diagnostics::Metrics),
     Notify(Result<String>),
+    AgentChange(Result<()>),
+    AgentUpdates(Vec<install::Release>),
+    #[cfg(target_os = "linux")]
+    Browser(Result<()>),
 }
 
 pub enum Dialog {
     Switch(PathBuf),
     Trust,
+    Agents,
+    AgentUpdates,
+    InstallAgent(String),
+    RemoveAgent(String),
     New {
         directory: bool,
         base: PathBuf,
@@ -99,6 +109,41 @@ pub enum Sidebar {
     Git,
 }
 
+pub struct AgentOperation {
+    pub id: String,
+    pub downloaded: Arc<AtomicU64>,
+    pub total: Option<u64>,
+    pub cancel: CancellationToken,
+    pub removing: bool,
+    replacing: bool,
+    connect_at: Option<u64>,
+}
+
+pub enum CodexAccount {
+    Unchecked,
+    Checking(u64),
+    StartingSignIn(u64),
+    Browser(u64, String),
+    FinishingSignIn(u64),
+    PreparingSignOut,
+    SigningOut(u64),
+    NeedsSignIn(Option<String>),
+    Ready,
+}
+
+impl CodexAccount {
+    fn connection(&self) -> Option<u64> {
+        match self {
+            Self::Checking(key)
+            | Self::StartingSignIn(key)
+            | Self::Browser(key, _)
+            | Self::FinishingSignIn(key)
+            | Self::SigningOut(key) => Some(*key),
+            _ => None,
+        }
+    }
+}
+
 pub struct Ide {
     pub prefs: Preferences,
     pub config: Config,
@@ -133,6 +178,12 @@ pub struct Ide {
     pub focus_dialog: bool,
     pub focus_prompt: bool,
     pub manager: AgentManager,
+    pub agent_operation: Option<AgentOperation>,
+    pub agent_setup_error: Option<String>,
+    pub agent_updates: BTreeMap<String, install::Release>,
+    agent_update_prompt: bool,
+    pub codex_account: CodexAccount,
+    connect_after_folder: Option<String>,
     ctx: Gui,
     pub runtime: Runtime,
     jobs: mpsc::Sender<(u64, Task)>,
@@ -214,6 +265,12 @@ impl Ide {
             focus_dialog: false,
             focus_prompt: false,
             manager,
+            agent_operation: None,
+            agent_setup_error: None,
+            agent_updates: BTreeMap::new(),
+            agent_update_prompt: false,
+            codex_account: CodexAccount::Unchecked,
+            connect_after_folder: None,
             ctx,
             runtime,
             jobs,
@@ -240,6 +297,7 @@ impl Ide {
         {
             this.fail(error);
         }
+        this.check_agent_updates();
         Ok(this)
     }
 
@@ -359,6 +417,7 @@ impl Ide {
         }
         self.record_files();
         self.manager.close_all();
+        self.codex_account = CodexAccount::Unchecked;
         self.work_abort.cancel();
         self.stop_search.cancel();
         self.work_abort = CancellationToken::new();
@@ -739,6 +798,123 @@ impl Ide {
             .position(|conversation| conversation.key == key)
     }
 
+    pub fn codex_native(&self) -> bool {
+        let root = self
+            .workspace
+            .as_ref()
+            .map_or(Path::new("/"), |ws| &ws.root);
+        self.agent == "codex"
+            && install::resolve(&self.config, &self.locations, "codex", root, None)
+                .is_ok_and(|(_, native)| native)
+    }
+
+    pub fn codex_account_needed(&self) -> bool {
+        !matches!(self.codex_account, CodexAccount::Ready) && self.codex_native()
+    }
+
+    pub fn check_codex_account(&mut self, sign_in: bool) {
+        if self.codex_account.connection().is_some() {
+            return;
+        }
+        let mode = if sign_in {
+            CodexMode::SignIn
+        } else {
+            CodexMode::CheckAccount
+        };
+        let result = self.start_codex_account(mode);
+        self.codex_account = match result {
+            Ok(key) if sign_in => CodexAccount::StartingSignIn(key),
+            Ok(key) => CodexAccount::Checking(key),
+            Err(error) => CodexAccount::NeedsSignIn(Some(error.to_string())),
+        };
+    }
+
+    fn start_codex_account(&mut self, mode: CodexMode) -> Result<u64> {
+        let workspace = if self.trusted() {
+            self.workspace()?.clone()
+        } else {
+            // Account-only requests do not need to enter an untrusted workspace.
+            std::fs::create_dir_all(&self.locations.state)?;
+            Workspace::open(&self.locations.state)?
+        };
+        let (spec, native) = install::resolve(
+            &self.config,
+            &self.locations,
+            "codex",
+            &workspace.root,
+            None,
+        )?;
+        anyhow::ensure!(native, "Native Codex is unavailable");
+        let lease = install::launch_lease(&self.locations, &spec)?;
+        let key = self.sequence();
+        self.manager.start_codex_account(
+            key,
+            Launch {
+                spec,
+                workspace,
+                restore: None,
+                idle: None,
+                terminal_auth: false,
+            },
+            mode,
+            lease,
+        )?;
+        Ok(key)
+    }
+
+    pub fn sign_out_codex(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.codex_account, CodexAccount::Ready),
+            "Codex is not signed in"
+        );
+        anyhow::ensure!(
+            !self
+                .conversations
+                .iter()
+                .any(|thread| thread.native_codex && thread.busy),
+            "Stop the active Codex turn before signing out"
+        );
+        for thread in self
+            .conversations
+            .iter()
+            .filter(|thread| thread.native_codex)
+        {
+            self.manager.close(thread.key);
+        }
+        self.codex_account = CodexAccount::PreparingSignOut;
+        self.advance_codex_sign_out();
+        Ok(())
+    }
+
+    fn advance_codex_sign_out(&mut self) {
+        if !matches!(self.codex_account, CodexAccount::PreparingSignOut) {
+            return;
+        }
+        if self
+            .conversations
+            .iter()
+            .any(|thread| thread.native_codex && self.manager.connection_running(thread.key))
+        {
+            self.ctx.request_repaint_after(Duration::from_millis(30));
+            return;
+        }
+        match self.start_codex_account(CodexMode::SignOut) {
+            Ok(key) => self.codex_account = CodexAccount::SigningOut(key),
+            Err(error) => {
+                self.codex_account = CodexAccount::Ready;
+                self.fail(error);
+            }
+        }
+    }
+
+    pub fn cancel_codex_sign_in(&mut self) {
+        if let Some(key) = self.codex_account.connection() {
+            self.manager.close(key);
+        }
+        self.codex_account = CodexAccount::NeedsSignIn(None);
+        self.status = "Codex sign-in canceled".into();
+    }
+
     pub fn new_conversation(&mut self, entry: Option<HistoryItem>) -> Result<()> {
         let root = self.workspace()?.root.clone();
         let profile = entry
@@ -766,7 +942,7 @@ impl Ide {
         self.thread = Some(key);
         self.agent = profile;
         self.conversations.push(conversation);
-        if entry.as_ref().is_none_or(|entry| entry.resumable) && self.trusted() {
+        if entry.as_ref().is_none_or(|entry| entry.resumable) {
             self.connect(key)?;
         }
         Ok(())
@@ -779,15 +955,37 @@ impl Ide {
         }
         let workspace = self.workspace()?.clone();
         let index = self.thread_index(key).context("Conversation was closed")?;
+        let thread = &self.conversations[index];
+        let profile = thread.profile.clone();
+        let native = thread.session.as_ref().map(|_| thread.native_codex);
+        if self
+            .agent_operation
+            .as_ref()
+            .is_some_and(|operation| operation.id == profile)
+        {
+            bail!("Wait for agent setup to finish");
+        }
+        let (spec, native) = match install::resolve(
+            &self.config,
+            &self.locations,
+            &profile,
+            &workspace.root,
+            native,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if install::for_profile(&self.config, &profile).is_some() && native != Some(false) {
+                    self.show_dialog(Dialog::InstallAgent(profile));
+                } else {
+                    self.conversations[index].status = error.to_string();
+                    return Err(error);
+                }
+                return Ok(());
+            }
+        };
+        let terminal_auth = cfg!(unix) && !native && safe_auth_target(&spec.executable);
+        let lease = install::launch_lease(&self.locations, &spec)?;
         let thread = &mut self.conversations[index];
-        let spec = self
-            .config
-            .agents
-            .iter()
-            .find(|agent| agent.id == thread.profile)
-            .context("Agent profile is missing from configuration")?
-            .clone();
-        let terminal_auth = cfg!(unix) && safe_auth_target(&spec.executable);
         let idle = (self.config.idle_agent_minutes > 0).then(|| {
             Duration::from_secs(
                 self.config
@@ -796,7 +994,7 @@ impl Ide {
                     .min(365 * 86400),
             )
         });
-        let result = self.manager.start(
+        let result = self.manager.start_backend(
             key,
             Launch {
                 spec,
@@ -805,12 +1003,166 @@ impl Ide {
                 idle,
                 terminal_auth,
             },
+            native,
+            lease,
         );
         if result.is_ok() {
+            thread.native_codex = native;
             thread.status = "Starting agent…".into();
             thread.online = true;
         }
         result
+    }
+
+    pub fn start_managed_agent(&mut self, profile: String) -> Result<()> {
+        self.agent.clone_from(&profile);
+        self.history_open = false;
+        self.prefs.assistant = true;
+        if self.codex_account_needed() {
+            self.thread = self
+                .conversations
+                .iter()
+                .rev()
+                .find(|thread| thread.native_codex)
+                .map(|thread| thread.key);
+            return Ok(());
+        }
+        if self.workspace.is_none() {
+            self.connect_after_folder = Some(profile);
+            self.choose_folder();
+            return Ok(());
+        }
+        if let Some(key) = self
+            .conversations
+            .iter()
+            .rev()
+            .find(|thread| thread.profile == profile && (thread.online || thread.session.is_none()))
+            .map(|thread| thread.key)
+        {
+            self.thread = Some(key);
+            if self
+                .thread_index(key)
+                .is_some_and(|index| self.conversations[index].online)
+            {
+                return Ok(());
+            }
+            return self.connect(key);
+        }
+        self.new_conversation(None)
+    }
+
+    fn check_agent_updates(&self) {
+        let root = install::managed_root(&self.locations);
+        let installed: Vec<_> = self
+            .config
+            .agents
+            .iter()
+            .filter_map(|spec| {
+                let package = install::for_profile(&self.config, &spec.id)?;
+                Some((package, package.installed(&root)?.version))
+            })
+            .collect();
+        if !installed.is_empty() {
+            self.job(
+                async move {
+                    Task::AgentUpdates(
+                        install::updates::check(installed, CancellationToken::new()).await,
+                    )
+                },
+                true,
+            );
+        }
+    }
+
+    pub fn agent_release(&self, id: &str, installed: Option<&str>) -> Option<install::Release> {
+        let package = install::for_profile(&self.config, id)?;
+        let Some(installed) = installed else {
+            return Some(package.release());
+        };
+        if let Some(release) = self.agent_updates.get(id)
+            && install::updates::is_newer(&release.version, installed)
+        {
+            return Some(release.clone());
+        }
+        install::updates::is_newer(package.version, installed).then(|| package.release())
+    }
+
+    pub fn change_managed_agent(&mut self, id: &str, remove: bool) -> Result<()> {
+        if self.agent_operation.is_some() {
+            bail!("Another agent setup is in progress");
+        }
+        if self.manager.profile_running(id) {
+            bail!("Disconnect this agent before changing its installation");
+        }
+        let package = install::for_profile(&self.config, id)
+            .context("Managed installation is unavailable for this agent")?;
+        let root = install::managed_root(&self.locations);
+        let installed = package.installed(&root).map(|record| record.version);
+        let release = if remove {
+            None
+        } else {
+            Some(
+                self.agent_release(id, installed.as_deref())
+                    .context("This agent is already up to date")?,
+            )
+        };
+        let downloaded = Arc::new(AtomicU64::new(0));
+        let total = release
+            .as_ref()
+            .and_then(|release| release.download_size(&root));
+        let cancel = CancellationToken::new();
+        self.agent_setup_error = None;
+        self.agent_operation = Some(AgentOperation {
+            id: id.into(),
+            downloaded: downloaded.clone(),
+            total,
+            cancel: cancel.clone(),
+            removing: remove,
+            replacing: installed.is_some(),
+            connect_at: (!remove && installed.is_none()).then_some(self.generation),
+        });
+        let ctx = self.ctx.clone();
+        self.job(
+            async move {
+                if let Some(release) = release {
+                    Task::AgentChange(
+                        install::install(
+                            &root,
+                            &release,
+                            installed.as_deref(),
+                            cancel,
+                            move |bytes, _| {
+                                downloaded.store(bytes, Ordering::Relaxed);
+                                ctx.request_repaint();
+                            },
+                        )
+                        .await,
+                    )
+                } else {
+                    Task::AgentChange(
+                        tokio::task::spawn_blocking(move || install::remove(&root, package))
+                            .await
+                            .map_err(Into::into)
+                            .and_then(|result| result),
+                    )
+                }
+            },
+            true,
+        );
+        Ok(())
+    }
+
+    pub fn authenticate_agent(&mut self, key: u64, method: String) {
+        match self.manager.send(key, Command::Authenticate(method)) {
+            Ok(()) => {
+                if let Some(index) = self.thread_index(key) {
+                    let thread = &mut self.conversations[index];
+                    thread.signing_in = true;
+                    thread.status = "Signing in…".into();
+                }
+            }
+            Err(error) => self.fail(error),
+        }
     }
 
     pub fn close_conversation(&mut self, key: u64) {
@@ -841,12 +1193,14 @@ impl Ide {
 
     pub fn start_auth(&mut self, key: u64, method: AuthTerminal) -> Result<()> {
         let index = self.thread_index(key).context("Conversation was closed")?;
-        let spec = self
-            .config
-            .agents
-            .iter()
-            .find(|agent| agent.id == self.conversations[index].profile)
-            .context("Missing agent profile")?;
+        let profile = &self.conversations[index].profile;
+        let (spec, _) = install::resolve(
+            &self.config,
+            &self.locations,
+            profile,
+            &self.workspace()?.root,
+            None,
+        )?;
         if !self.trusted() || !safe_auth_target(&spec.executable) {
             bail!("Terminal authentication is unavailable");
         }
@@ -1055,10 +1409,107 @@ impl Ide {
     }
 
     fn apply_agent(&mut self, key: u64, event: Event) {
+        if self.codex_account.connection() == Some(key) {
+            match event {
+                Event::CodexAccount(ready) => {
+                    if ready && matches!(self.codex_account, CodexAccount::FinishingSignIn(_)) {
+                        self.status = "Codex signed in".into();
+                        if self.agent == "codex" {
+                            self.history_open = false;
+                            if self.thread.is_some_and(|key| {
+                                self.conversations.iter().any(|thread| {
+                                    thread.key == key && thread.native_codex && !thread.online
+                                })
+                            }) {
+                                self.thread = None;
+                            }
+                        }
+                        if !self.ctx.input(|input| input.focused) {
+                            self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            self.ctx.send_viewport_cmd(
+                                egui::ViewportCommand::RequestUserAttention(
+                                    egui::UserAttentionType::Informational,
+                                ),
+                            );
+                        }
+                    }
+                    if !ready && matches!(self.codex_account, CodexAccount::SigningOut(_)) {
+                        self.status = "Signed out of Codex".into();
+                    }
+                    self.codex_account = if ready {
+                        CodexAccount::Ready
+                    } else {
+                        CodexAccount::NeedsSignIn(None)
+                    };
+                }
+                Event::OpenLogin(url)
+                    if matches!(self.codex_account, CodexAccount::StartingSignIn(_)) =>
+                {
+                    self.open_browser(url.clone());
+                    self.codex_account = CodexAccount::Browser(key, url);
+                    self.status = "Waiting for Codex sign-in…".into();
+                }
+                Event::CodexFinishingSignIn
+                    if matches!(self.codex_account, CodexAccount::Browser(..)) =>
+                {
+                    self.codex_account = CodexAccount::FinishingSignIn(key);
+                    self.status = "Finishing Codex sign-in…".into();
+                }
+                Event::Error { message, .. } => {
+                    if matches!(self.codex_account, CodexAccount::SigningOut(_)) {
+                        self.codex_account = CodexAccount::Ready;
+                        self.fail(message);
+                    } else {
+                        self.status = "Codex account setup failed".into();
+                        self.codex_account = CodexAccount::NeedsSignIn(Some(message));
+                    }
+                }
+                Event::Disconnected(_) => {
+                    self.codex_account =
+                        if matches!(self.codex_account, CodexAccount::SigningOut(_)) {
+                            CodexAccount::Ready
+                        } else {
+                            CodexAccount::NeedsSignIn(None)
+                        };
+                }
+                _ => {}
+            }
+            return;
+        }
         let Some(index) = self.thread_index(key) else {
             return;
         };
+        if self.conversations[index].native_codex {
+            match &event {
+                Event::Ready { .. }
+                    if !matches!(
+                        self.codex_account,
+                        CodexAccount::PreparingSignOut | CodexAccount::SigningOut(_)
+                    ) =>
+                {
+                    self.codex_account = CodexAccount::Ready
+                }
+                Event::Error {
+                    auth_required: true,
+                    ..
+                } => {
+                    if self.codex_account.connection().is_none()
+                        && !matches!(self.codex_account, CodexAccount::PreparingSignOut)
+                    {
+                        self.codex_account = CodexAccount::NeedsSignIn(None);
+                    }
+                    self.manager.close(key);
+                }
+                _ => {}
+            }
+        }
         match event {
+            Event::OpenLogin(url) => {
+                if self.trusted() && self.conversations[index].signing_in {
+                    self.conversations[index].status = "Complete sign-in in your browser…".into();
+                    self.open_browser(url);
+                }
+            }
             Event::Question(question) => {
                 self.questions.push_back(Pending {
                     key,
@@ -1112,6 +1563,52 @@ impl Ide {
 
     fn apply_job(&mut self, task: Task) {
         match task {
+            Task::AgentUpdates(releases) => {
+                let root = install::managed_root(&self.locations);
+                for release in releases {
+                    if release.package.installed(&root).is_some_and(|record| {
+                        install::updates::is_newer(&release.version, &record.version)
+                    }) {
+                        self.agent_updates
+                            .insert(release.package.id.into(), release);
+                    }
+                }
+                self.agent_update_prompt = !self.agent_updates.is_empty();
+            }
+            Task::AgentChange(result) => {
+                if let Some(operation) = self.agent_operation.take() {
+                    match result {
+                        Ok(()) => {
+                            self.agent_updates.remove(&operation.id);
+                            if operation.id == "codex" {
+                                self.codex_account = CodexAccount::Unchecked;
+                            }
+                            self.status = if operation.removing {
+                                "Agent removed"
+                            } else if operation.replacing {
+                                "Agent updated"
+                            } else {
+                                "Agent installed"
+                            }
+                            .into();
+                            if operation.connect_at == Some(self.generation) {
+                                if matches!(self.dialog, Some(Dialog::Agents)) {
+                                    self.dialog = None;
+                                }
+                                let result = self.start_managed_agent(operation.id);
+                                self.report(result);
+                            }
+                        }
+                        Err(_) if operation.cancel.is_cancelled() => {
+                            self.status = "Installation cancelled".into();
+                        }
+                        Err(error) => {
+                            self.agent_setup_error = Some(error.to_string());
+                            self.fail(error);
+                        }
+                    }
+                }
+            }
             Task::Watch(Ok(watch)) => self.watcher = Some(watch),
             Task::Watch(Err(error)) => self.fail(error),
             Task::Refresh(files) => {
@@ -1173,8 +1670,15 @@ impl Ide {
                 }
             }
             Task::Folder(path) => {
+                let connect = self.connect_after_folder.take();
                 if let Some(path) = path {
                     self.request_workspace(path);
+                    if let Some(profile) = connect
+                        && self.workspace.is_some()
+                    {
+                        let result = self.start_managed_agent(profile);
+                        self.report(result);
+                    }
                 }
             }
             Task::Image(key, result) => match result {
@@ -1203,7 +1707,38 @@ impl Ide {
                 Ok(message) => self.status = message,
                 Err(error) => self.fail(error),
             },
+            #[cfg(target_os = "linux")]
+            Task::Browser(result) => self.report(result),
         }
+    }
+
+    pub fn open_browser(&self, url: String) {
+        #[cfg(target_os = "linux")]
+        self.job(
+            async move {
+                let result = async {
+                    let mut launcher = tokio::process::Command::new("xdg-open")
+                        .arg(url)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .context("Could not start the desktop browser launcher (xdg-open)")?;
+                    if let Ok(status) =
+                        tokio::time::timeout(Duration::from_secs(5), launcher.wait()).await
+                        && !status.context("Could not open the browser")?.success()
+                    {
+                        bail!("The desktop could not open the browser");
+                    }
+                    Ok(())
+                }
+                .await;
+                Task::Browser(result)
+            },
+            true,
+        );
+        #[cfg(not(target_os = "linux"))]
+        self.ctx.open_url(egui::OpenUrl::new_tab(url));
     }
 
     pub fn agent_version(&self, spec: config::AgentSpec) {
@@ -1252,6 +1787,7 @@ impl Ide {
             };
             self.apply_agent(key, event);
         }
+        self.advance_codex_sign_out();
         if !self.manager.rx.is_empty() {
             self.ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -1262,6 +1798,18 @@ impl Ide {
         }
         self.questions
             .retain(|pending| !pending.question.answer.is_closed());
+        if self.agent_update_prompt
+            && self.dialog.is_none()
+            && self.questions.is_empty()
+            && self.agent_operation.is_none()
+            && self.codex_account.connection().is_none()
+            && !self.conversations.iter().any(|thread| thread.busy)
+        {
+            self.agent_update_prompt = false;
+            if !self.agent_updates.is_empty() {
+                self.show_dialog(Dialog::AgentUpdates);
+            }
+        }
         for (key, success) in self
             .tabs
             .iter_mut()
@@ -1452,6 +2000,9 @@ impl eframe::App for Ide {
         }
         let _ = self.persisted();
         self.tabs.clear();
+        if let Some(operation) = &self.agent_operation {
+            operation.cancel.cancel();
+        }
         self.manager.shutdown();
     }
 }

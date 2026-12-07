@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsString,
     fs,
@@ -166,6 +166,8 @@ pub struct Config {
     pub shell: Option<PathBuf>,
     pub idle_agent_minutes: u64,
     pub agents: Vec<AgentSpec>,
+    #[serde(skip)]
+    pub overrides: BTreeSet<String>,
 }
 
 impl Default for Config {
@@ -174,6 +176,7 @@ impl Default for Config {
             shell: None,
             idle_agent_minutes: 15,
             agents: Vec::new(),
+            overrides: BTreeSet::new(),
         }
     }
 }
@@ -205,6 +208,7 @@ impl Config {
                     );
                 }
             }
+            config.overrides.insert(spec.id.clone());
             if let Some(index) = agents.iter().position(|agent| agent.id == spec.id) {
                 agents[index] = spec;
             } else {

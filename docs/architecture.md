@@ -8,13 +8,16 @@ Oxide uses one native eframe window with egui panels, the Glow renderer, a two-t
 | Workspace and storage | `workspace.rs`, `config.rs` |
 | Search and source control | `search.rs`, `git.rs` |
 | Interactive terminal | `terminal.rs` |
-| ACP client | `agents/manager.rs`, `agents/protocol.rs`, `agents/terminals.rs` |
+| Agent catalog and installer | `agents/install.rs` |
+| Agent clients | `agents/manager.rs`, `agents/codex.rs`, `agents/protocol.rs`, `agents/terminals.rs` |
 | Backend interface and conversation state | `agents/backend.rs`, `agents/events.rs`, `agents/session.rs` |
 | Linux process measurement | `diagnostics.rs` |
 
 ## Agent lifecycle
 
-The agent manager creates one ACP process per connected conversation, with at most four active connections. Each process has its own session ownership, prompt state, credentials environment, terminals, cancellation token, and bounded event and command queues. The backend interface accepts launch settings and emits provider-independent events. ACP v1 message dispatch and JSON-RPC framing share the upstream Rust SDK across all profiles. Stderr is drained independently.
+The agent manager creates one agent process per connected conversation, with at most four active connections. Each process has its own session ownership, prompt state, credentials environment, terminals, cancellation token, and bounded event and command queues. The backend interface accepts launch settings and emits provider-independent events. Native Codex uses the App Server JSON-RPC interface over stdio. ACP v1 message dispatch and framing use the upstream Rust SDK. ACP stderr is drained independently.
+
+Managed installation uses a versioned catalog of upstream URLs, sizes, and digests. A background startup check consults official stable release metadata for installed managed agents. The installer uses system download and archive tools, verifies publisher digests in staging, and publishes the completed agent in the same state directory. File locks coordinate installation, removal, and active agent processes across windows. Installed packages are separate from the application release and are launched on demand.
 
 The SDK supplies request correlation and message ordering. Oxide limits stdio frames to 6 MiB, admits at most 12 pending `session/update` frames per connection ahead of dispatch, and applies UI backpressure through a bounded event channel. The SDK uses its own internal queues for other RPC traffic. Forms and approvals are handled outside the ordered dispatch loop so cancellation and responses can continue. The UI drains updates in batches and keeps bounded transcripts and tool output.
 

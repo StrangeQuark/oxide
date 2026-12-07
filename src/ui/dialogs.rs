@@ -3,6 +3,7 @@ use crate::{
     agents::{
         backend::Command,
         events::{Decision, Interaction},
+        install,
     },
     app::{Dialog, Ide, Pending},
     editor::label,
@@ -56,6 +57,150 @@ impl Ide {
                             }
                             keep = false;
                         }
+                    }
+                }
+                Dialog::AgentUpdates => {
+                    ui.heading("Agent updates available");
+                    let root = install::managed_root(&self.locations);
+                    let mut update = None;
+                    let mut available = false;
+                    for spec in &self.config.agents {
+                        let Some(release) = self.agent_updates.get(&spec.id) else { continue; };
+                        let Some(installed) = release.package.installed(&root) else { continue; };
+                        if !install::updates::is_newer(&release.version, &installed.version) { continue; }
+                        available = true;
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(&spec.name);
+                            ui.label(format!("{} to {}", installed.version, release.version));
+                            if let Some(bytes) = release.download_size(&root) {
+                                ui.weak(format!("{:.1} MB download", bytes as f64 / 1e6));
+                            }
+                            let running = self.manager.profile_running(&spec.id);
+                            if ui.add_enabled(!running && self.agent_operation.is_none(), Button::new("Upgrade"))
+                                .on_disabled_hover_text("Disconnect the agent or wait for setup to finish")
+                                .clicked()
+                            {
+                                update = Some(spec.id.clone());
+                            }
+                            if running && !self.conversations.iter().any(|thread| thread.profile == spec.id && thread.busy)
+                                && ui.button("Disconnect").clicked()
+                            {
+                                self.manager.close_profile(&spec.id);
+                            }
+                        });
+                    }
+                    if !available { keep = false; }
+                    if let Some(id) = update {
+                        let result = self.change_managed_agent(&id, false);
+                        if result.is_ok() { next = Some(Dialog::Agents); keep = false; }
+                        self.report(result);
+                    }
+                }
+                Dialog::Agents => {
+                    ui.heading("Agents");
+                    if let Some(error) = &self.agent_setup_error {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    if let Some(operation) = &self.agent_operation {
+                        if !operation.removing {
+                            let downloaded = operation.downloaded.load(std::sync::atomic::Ordering::Relaxed);
+                            if let Some(total) = operation.total {
+                                let message = if downloaded >= total {
+                                    format!("Finishing installation of {}", operation.id)
+                                } else { format!("Downloading {}", operation.id) };
+                                ui.add(egui::ProgressBar::new(downloaded as f32 / total as f32).text(message));
+                            } else {
+                                ui.label(format!("Downloading and installing {} · {:.1} MB downloaded", operation.id, downloaded as f64 / 1e6));
+                            }
+                            if ui.add_enabled(!operation.cancel.is_cancelled(), Button::new("Cancel download")).clicked() {
+                                operation.cancel.cancel();
+                            }
+                        } else { ui.label("Removing agent…"); }
+                    }
+                    let root = install::managed_root(&self.locations);
+                    let workspace = self.workspace.as_ref().map(|workspace| workspace.root.as_path()).unwrap_or(std::path::Path::new("/"));
+                    let mut connect = None;
+                    ScrollArea::vertical().max_height(390.0).show(ui, |ui| {
+                        for spec in &self.config.agents {
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(&spec.name);
+                                let package = install::for_profile(&self.config, &spec.id);
+                                let installed = package.and_then(|pkg| pkg.installed(&root));
+                                let local = install::resolve(&self.config, &self.locations, &spec.id, workspace, None).is_ok();
+                                let running = self.manager.profile_running(&spec.id);
+                                if let Some(installed) = &installed {
+                                    ui.weak(format!("{} · {:.1} MB on disk", installed.version, installed.bytes as f64 / 1e6));
+                                } else if local { ui.weak("Available locally"); }
+                                else if let Some(package) = package {
+                                    let bytes = package.release().download_size(&root).unwrap_or_default();
+                                    ui.weak(format!("{:.1} MB download", bytes as f64 / 1e6));
+                                } else { ui.weak("Uses an external installation"); }
+                                let free = self.agent_operation.is_none();
+                                if local && ui.button("Connect").clicked() {
+                                    connect = Some(spec.id.clone());
+                                }
+                                if package.is_some() && !running {
+                                    if installed.is_none() && ui.add_enabled(free, Button::new("Install…")).clicked() {
+                                        next = Some(Dialog::InstallAgent(spec.id.clone()));
+                                        keep = false;
+                                    } else if let Some(installed) = &installed {
+                                        if self.agent_release(&spec.id, Some(&installed.version)).is_some()
+                                            && ui.add_enabled(free, Button::new("Update…")).clicked() {
+                                            next = Some(Dialog::InstallAgent(spec.id.clone()));
+                                            keep = false;
+                                        }
+                                        if ui.add_enabled(free, Button::new("Remove…")).clicked() {
+                                            next = Some(Dialog::RemoveAgent(spec.id.clone()));
+                                            keep = false;
+                                        }
+                                    }
+                                } else if running && !self.conversations.iter().any(|thread| thread.profile == spec.id && thread.busy)
+                                    && ui.button("Disconnect").clicked() {
+                                    self.manager.close_profile(&spec.id);
+                                }
+                            });
+                        }
+                    });
+                    if let Some(profile) = connect {
+                        let result = self.start_managed_agent(profile);
+                        self.report(result);
+                        keep = false;
+                    }
+                }
+                Dialog::InstallAgent(id) => {
+                    let root = install::managed_root(&self.locations);
+                    let installed = install::for_profile(&self.config, id).and_then(|package| package.installed(&root));
+                    ui.heading(if installed.is_some() { "Update agent" } else { "Install agent" });
+                    if let Some(release) = self.agent_release(id, installed.as_ref().map(|record| record.version.as_str())) {
+                        ui.label(format!("{} {}", id, release.version));
+                        if let Some(total) = release.download_size(&root) { ui.weak(format!("{:.1} MB download", total as f64 / 1e6)); }
+                        ui.label("Oxide will verify each upstream download and install it for this user.");
+                        if release.package.node {
+                            ui.label("Gemini uses a private Node runtime managed by Oxide.");
+                        }
+                        egui::CollapsingHeader::new("Download sources and commands").show(ui, |ui| {
+                            ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                                for asset in release.assets(&root) {
+                                    ui.monospace(asset.install_steps());
+                                }
+                            });
+                        });
+                        if primary(ui, if installed.is_some() { "Confirm update" } else { "Confirm installation" }).clicked() {
+                            let result = self.change_managed_agent(id, false);
+                            if result.is_ok() { next = Some(Dialog::Agents); keep = false; }
+                            self.report(result);
+                        }
+                    }
+                }
+                Dialog::RemoveAgent(id) => {
+                    ui.heading("Remove agent integration?");
+                    ui.label(format!("Remove the Oxide-managed copy of {id}. Your account and conversation history stay available."));
+                    if ui.button("Remove").clicked() {
+                        let result = self.change_managed_agent(id, true);
+                        if result.is_ok() { next = Some(Dialog::Agents); keep = false; }
+                        self.report(result);
                     }
                 }
                 Dialog::New { directory, base, input } => {
@@ -260,7 +405,7 @@ impl Ide {
                     ui.heading("Open external link?");
                     ui.monospace(url.as_str());
                     if primary(ui, "Open in browser").clicked() {
-                        ctx.open_url(egui::OpenUrl::new_tab(url.as_str()));
+                        self.open_browser(url.clone());
                         keep = false;
                     }
                 }
@@ -275,7 +420,8 @@ impl Ide {
             }
             if keep {
                 ui.separator();
-                if ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| ui.button("Close")).inner.clicked() {
+                let close = if matches!(dialog, Dialog::AgentUpdates) { "Later" } else { "Close" };
+                if ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| ui.button(close)).inner.clicked() {
                     keep = false;
                 }
             }

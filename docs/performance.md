@@ -8,6 +8,29 @@ Linux PSS apportions shared pages, while summed descendant RSS counts shared pag
 
 The original goals are empty IDE PSS at most 75 MB, typical project PSS at most 100 MB, idle CPU at most 0.5%, roughly one second warm startup, and a stripped executable around 30 MB or less.
 
+## Optional agent downloads
+
+Measured December 6, 2026 with the same locked release build and benchmark before and after adding the manager. Both runs used the same i9-13900KF, Ubuntu 26.04.1 LTS, Linux 7.0.0-44, and Xvfb with llvmpipe on LLVM 22.1.2. The baseline was `bd1e7ff`. Each run started with fresh application state.
+
+| Metric | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Stripped executable | 27,500,976 B | 27,847,696 B | +346,720 B (+1.26%) |
+| Gzipped executable (`gzip -cn`) | 7,206,253 B | 7,355,081 B | +148,828 B |
+| Median warm window startup | 59 ms | 57 ms | −2 ms |
+| Empty IDE PSS | 73,938 KiB | 74,178 KiB | +240 KiB |
+| Empty IDE RSS | 118,532 KiB | 119,920 KiB | +1,388 KiB |
+| Typical workspace PSS | 75,360 KiB | 75,797 KiB | +437 KiB |
+| Typical workspace RSS | 120,148 KiB | 121,696 KiB | +1,548 KiB |
+| Idle CPU, empty and typical workspace | 0.000% | 0.000% | 0.000 pp |
+| Idle descendant processes, empty and typical workspace | 0 | 0 | 0 |
+| Large workspace PSS | 75,635 KiB | 75,785 KiB | +150 KiB |
+| PTY after 20,000 lines, IDE PSS | 83,715 KiB | 83,983 KiB | +268 KiB |
+| After five mock turns, IDE PSS | 83,103 KiB | 83,262 KiB | +159 KiB |
+
+Warm samples were 59, 59, and 58 ms before and 57, 57, and 57 ms after. The 2 ms difference is smaller than the window polling interval. Each idle sample ran for 20 seconds and recorded zero process ticks. Empty PSS was 75.71 MB before and 75.96 MB after in decimal units, slightly above the 75 MB target in both runs. The small memory changes reflect single snapshots and can vary with graphics and system-library sharing.
+
+Both runs completed the editor, terminal, large-workspace, mock streaming, profile switching, and replay scenarios. A separate fresh GUI launch with Codex and OpenCode already installed had zero descendants and 74,927 KiB PSS in a small disposable workspace. The release added no Rust dependencies and contains no agent binaries or Node runtime. The [agent compatibility matrix](agent-compatibility.md) lists provider download and installed sizes separately.
+
 ## Reference results
 
 Measured December 5, 2026 on an Intel Core i9-13900KF running Ubuntu 26.04.1 LTS, Linux 7.0.0-44-generic, and Xvfb with llvmpipe on LLVM 22.1.2. The executable was stripped and measured **27,500,976 bytes**. The median warm window startup was **58 ms** across three launches of 60, 58, and 58 ms. The 20-second empty and typical-workspace samples each recorded **0.000% IDE CPU** at the resolution of Linux process ticks.

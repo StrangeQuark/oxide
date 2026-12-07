@@ -106,6 +106,8 @@ pub struct HistoryItem {
     #[serde(default)]
     pub resumable: bool,
     #[serde(default)]
+    pub native_codex: bool,
+    #[serde(default)]
     pub messages: VecDeque<Message>,
 }
 
@@ -134,6 +136,9 @@ pub enum Update {
 #[derive(Debug)]
 pub enum Event {
     Process(u32),
+    OpenLogin(String),
+    CodexFinishingSignIn,
+    CodexAccount(bool),
     Connected {
         version: String,
         capabilities: Capabilities,

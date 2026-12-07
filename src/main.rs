@@ -47,12 +47,10 @@ fn auth_terminal(
 ) -> Result<()> {
     let locations = config::Locations::discover()?;
     let config = config::Config::load(&locations.config)?;
-    let spec = config
-        .agents
-        .iter()
-        .find(|spec| std::ffi::OsStr::new(&spec.id) == profile)
-        .context("Unknown agent profile")?;
     let workspace = workspace::Workspace::open(&root)?;
+    let id = profile.to_str().context("Invalid agent profile")?;
+    let (spec, _) =
+        oxide_ide::agents::install::resolve(&config, &locations, id, &workspace.root, None)?;
     let prefs: config::Preferences =
         config::load_json(&locations.state.join("preferences.json"), 512 * 1024)?;
     if !prefs.trusted.contains(&workspace.root) || !app::safe_auth_target(&spec.executable) {

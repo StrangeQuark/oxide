@@ -1,5 +1,6 @@
 use super::{
     backend::{AgentBackend, Command, Emitter, Handle, Launch},
+    codex::{CodexBackend, CodexMode},
     events::Event,
     protocol::AcpBackend,
 };
@@ -10,12 +11,12 @@ use tokio_util::sync::CancellationToken;
 
 struct Connection {
     commands: mpsc::Sender<Command>,
+    profile: String,
     stop: CancellationToken,
     task: JoinHandle<()>,
 }
 
 pub struct AgentManager {
-    backend: Box<dyn AgentBackend>,
     runtime: Runtime,
     wake: Arc<dyn Fn() + Send + Sync>,
     events: mpsc::Sender<(u64, Event)>,
@@ -27,7 +28,6 @@ impl AgentManager {
     pub fn new(runtime: Runtime, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (events, rx) = mpsc::channel(128);
         Self {
-            backend: Box::new(AcpBackend),
             runtime,
             wake,
             events,
@@ -37,6 +37,41 @@ impl AgentManager {
     }
 
     pub fn start(&mut self, id: u64, launch: Launch) -> Result<()> {
+        self.start_backend(id, launch, false, None)
+    }
+
+    pub fn start_backend(
+        &mut self,
+        id: u64,
+        launch: Launch,
+        codex: bool,
+        lease: Option<std::fs::File>,
+    ) -> Result<()> {
+        let backend: &dyn AgentBackend = if codex {
+            &CodexBackend(CodexMode::Conversation)
+        } else {
+            &AcpBackend
+        };
+        self.start_with(id, launch, backend, lease)
+    }
+
+    pub fn start_codex_account(
+        &mut self,
+        id: u64,
+        launch: Launch,
+        mode: CodexMode,
+        lease: Option<std::fs::File>,
+    ) -> Result<()> {
+        self.start_with(id, launch, &CodexBackend(mode), lease)
+    }
+
+    fn start_with(
+        &mut self,
+        id: u64,
+        launch: Launch,
+        backend: &dyn AgentBackend,
+        lease: Option<std::fs::File>,
+    ) -> Result<()> {
         self.connections
             .retain(|_, connection| !connection.task.is_finished());
         if self.connections.contains_key(&id) {
@@ -52,17 +87,23 @@ impl AgentManager {
             tx: self.events.clone(),
             wake: self.wake.clone(),
         };
-        let task = self.runtime.spawn(self.backend.run(
+        let profile = launch.spec.id.clone();
+        let run = backend.run(
             launch,
             Handle {
                 commands: receiver,
                 cancel: stop.clone(),
                 events,
             },
-        ));
+        );
+        let task = self.runtime.spawn(async move {
+            let _lease = lease;
+            run.await;
+        });
         self.connections.insert(
             id,
             Connection {
+                profile,
                 commands,
                 stop,
                 task,
@@ -88,6 +129,28 @@ impl AgentManager {
 
     pub fn close(&self, id: u64) {
         if let Some(connection) = self.connections.get(&id) {
+            connection.stop.cancel();
+        }
+    }
+
+    pub fn connection_running(&self, id: u64) -> bool {
+        self.connections
+            .get(&id)
+            .is_some_and(|connection| !connection.task.is_finished())
+    }
+
+    pub fn profile_running(&self, profile: &str) -> bool {
+        self.connections
+            .values()
+            .any(|connection| connection.profile == profile && !connection.task.is_finished())
+    }
+
+    pub fn close_profile(&self, profile: &str) {
+        for connection in self
+            .connections
+            .values()
+            .filter(|connection| connection.profile == profile)
+        {
             connection.stop.cancel();
         }
     }

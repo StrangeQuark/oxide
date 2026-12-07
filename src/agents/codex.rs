@@ -1,0 +1,1051 @@
+use super::{
+    backend::{AgentBackend, Attachment, Command, Emitter, Handle, Launch},
+    events::{
+        Auth, Capabilities, Choice, Decision, Event, HistoryItem, Interaction, Message, Question,
+        Role, Setting, Update,
+    },
+};
+use crate::process::ProcessGroup;
+use anyhow::{Context, Result, bail, ensure};
+use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use serde_json::{Value, json};
+use std::{collections::HashSet, path::Path, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncWriteExt, BufWriter},
+    process::{ChildStdin, ChildStdout, Command as Process},
+    sync::oneshot,
+};
+use tokio_util::codec::{FramedRead, LinesCodec};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CodexMode {
+    Conversation,
+    CheckAccount,
+    SignIn,
+    SignOut,
+}
+
+pub struct CodexBackend(pub CodexMode);
+
+impl AgentBackend for CodexBackend {
+    fn run(&self, launch: Launch, handle: Handle) -> BoxFuture<'static, ()> {
+        let mode = self.0;
+        Box::pin(async move {
+            let events = handle.events.clone();
+            let reason = match run(launch, handle, mode).await {
+                Ok(ready) => {
+                    if let Some(ready) = ready {
+                        events.send(Event::CodexAccount(ready)).await;
+                    }
+                    "Codex disconnected".into()
+                }
+                Err(error) if mode != CodexMode::Conversation => {
+                    events
+                        .send(Event::Error {
+                            message: error.to_string(),
+                            auth_required: false,
+                        })
+                        .await;
+                    "Codex disconnected".into()
+                }
+                Err(error) => format!("Codex disconnected · {error}"),
+            };
+            events.send(Event::Disconnected(reason)).await;
+        })
+    }
+}
+
+async fn run(launch: Launch, handle: Handle, mode: CodexMode) -> Result<Option<bool>> {
+    let executable = launch.spec.executable_path(&launch.workspace.root)?;
+    let home = launch.spec.env.get("CODEX_HOME");
+    ensure!(
+        home.is_some() || mode != CodexMode::SignOut,
+        "Oxide's Codex data directory is unavailable"
+    );
+    let account_lock = if let Some(home) = home {
+        let mut directory = std::fs::DirBuilder::new();
+        directory.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+        directory
+            .create(home)
+            .context("Could not create the Codex data directory")?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(Path::new(home).join("oxide-account.lock"))
+            .context("Could not open the Codex account lock")?;
+        if matches!(mode, CodexMode::SignIn | CodexMode::SignOut) {
+            lock.try_lock()
+                .context("Disconnect Codex in any other Oxide window before changing accounts")?;
+        } else {
+            lock.try_lock_shared()
+                .context("Another Oxide window is changing the Codex account")?;
+        }
+        Some(lock)
+    } else {
+        None
+    };
+    let mut cmd = Process::new(executable);
+    cmd.args(&launch.spec.args)
+        .current_dir(&launch.workspace.root)
+        .env_clear()
+        .envs(launch.spec.environment())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let (mut child, mut group) =
+        ProcessGroup::spawn(&mut cmd).context("Could not launch Codex App Server")?;
+    if let Some(pid) = group.id() {
+        handle.events.send(Event::Process(pid)).await;
+    }
+    let cancel = handle.cancel.clone();
+    let mut wire = Wire {
+        reader: FramedRead::new(
+            child.stdout.take().context("Missing Codex stdout")?,
+            LinesCodec::new_with_max_length(8 * 1024 * 1024),
+        ),
+        writer: BufWriter::new(child.stdin.take().context("Missing Codex stdin")?),
+        events: handle.events.clone(),
+        id: 0,
+        approvals: FuturesUnordered::new(),
+        thread: launch.restore.clone(),
+        turn: None,
+        login: None,
+        starting_turn: false,
+        streamed: HashSet::new(),
+        images: None,
+    };
+    let result = tokio::select! {
+        result = drive(&mut wire, launch, handle, mode) => result,
+        _ = cancel.cancelled() => Ok(None),
+    };
+    if let Some(login) = wire.login.take() {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            wire.request("account/login/cancel", json!({"loginId":login})),
+        )
+        .await;
+    }
+    group.kill();
+    let _ = child.kill().await;
+    if let Some(lock) = account_lock {
+        lock.unlock()
+            .context("Could not release the Codex account lock")?;
+    }
+    result
+}
+
+type Approval = BoxFuture<'static, (Value, Option<String>, Value)>;
+
+enum Incoming {
+    Frame(Value),
+    Reply(Value),
+}
+
+struct Wire {
+    reader: FramedRead<ChildStdout, LinesCodec>,
+    writer: BufWriter<ChildStdin>,
+    events: Emitter,
+    id: u64,
+    approvals: FuturesUnordered<Approval>,
+    thread: Option<String>,
+    turn: Option<String>,
+    login: Option<String>,
+    starting_turn: bool,
+    streamed: HashSet<String>,
+    images: Option<tempfile::TempDir>,
+}
+
+impl Wire {
+    async fn send(&mut self, message: Value) -> Result<()> {
+        let bytes = serde_json::to_vec(&message)?;
+        self.writer.write_all(&bytes).await?;
+        self.writer.write_all(b"\n").await?;
+        self.writer.flush().await?;
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Result<Incoming> {
+        loop {
+            tokio::select! {
+                frame = self.reader.next() => {
+                    let frame = frame.context("Codex closed its output")??;
+                    if let Ok(value) = serde_json::from_str(&frame) { return Ok(Incoming::Frame(value)); }
+                }
+                Some((id, turn, response)) = self.approvals.next(), if !self.approvals.is_empty() => {
+                    let result = if turn.is_none() || self.turn == turn { response } else { json!({"decision":"cancel"}) };
+                    return Ok(Incoming::Reply(json!({"id":id,"result":result})));
+                }
+            }
+        }
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.id += 1;
+        let id = self.id;
+        self.send(json!({"id":id,"method":method,"params":params}))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let response = match self.next().await? {
+                    Incoming::Frame(response) => response,
+                    Incoming::Reply(reply) => {
+                        self.send(reply).await?;
+                        continue;
+                    }
+                };
+                if response.get("method").is_none() && response["id"].as_u64() == Some(id) {
+                    if let Some(error) = response.get("error") {
+                        bail!("Codex {method} failed. {}", clean_error(&error["message"]));
+                    }
+                    return Ok(response["result"].clone());
+                }
+                self.dispatch(response).await?;
+            }
+        })
+        .await
+        .with_context(|| format!("Codex {method} timed out"))?
+    }
+
+    async fn dispatch(&mut self, frame: Value) -> Result<()> {
+        let Some(method) = frame["method"].as_str() else {
+            return Ok(());
+        };
+        let params = &frame["params"];
+        if let Some(id) = frame.get("id") {
+            return self.approval(id.clone(), method, params).await;
+        }
+        if params.get("threadId").is_some() && params["threadId"].as_str() != self.thread.as_deref()
+        {
+            return Ok(());
+        }
+        match method {
+            "turn/started" if self.starting_turn => self.turn = field(&params["turn"], "id"),
+            "turn/completed" if self.starting_turn || self.turn.is_some() => {
+                self.turn = None;
+                self.starting_turn = false;
+                self.streamed.clear();
+                self.images = None;
+                self.approvals.clear();
+                let turn = &params["turn"];
+                self.events
+                    .send(Event::PromptFinished(
+                        turn["status"].as_str().unwrap_or("finished").into(),
+                    ))
+                    .await;
+                if turn["status"] == "failed" {
+                    self.events
+                        .send(Event::Error {
+                            message: clean_error(&turn["error"]["message"]),
+                            auth_required: turn["error"]["codexErrorInfo"] == "unauthorized",
+                        })
+                        .await;
+                }
+            }
+            "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" => {
+                let id = field(params, "itemId");
+                if let Some(id) = &id
+                    && self.streamed.len() < 512
+                {
+                    self.streamed.insert(id.clone());
+                }
+                let role = if method == "item/agentMessage/delta" {
+                    Role::Agent
+                } else {
+                    Role::Thought
+                };
+                self.update(Update::Message(Message {
+                    role,
+                    id,
+                    text: bounded(params["delta"].as_str().unwrap_or_default(), 48 * 1024),
+                }))
+                .await;
+            }
+            "item/started" | "item/completed" => {
+                self.item(&params["item"], method == "item/completed", false)
+                    .await
+            }
+            "turn/diff/updated" => {
+                self.update(Update::Tool { id: format!("diff-{}", params["turnId"]),
+                    fields: json!({"title":"Turn diff","status":"completed","rawOutput":bounded(params["diff"].as_str().unwrap_or_default(), 48 * 1024)}) }).await;
+            }
+            "turn/plan/updated" => {
+                let plan: Vec<_> = params["plan"].as_array().into_iter().flatten().take(40).map(|step| json!({
+                    "content":bounded(step["step"].as_str().unwrap_or_default(), 512),
+                    "status": if step["status"] == "inProgress" { "in_progress" } else { step["status"].as_str().unwrap_or("pending") },
+                })).collect();
+                self.update(Update::Plan(json!(plan))).await;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn update(&mut self, update: Update) {
+        self.events.send(Event::Update(update)).await;
+    }
+
+    async fn item(&mut self, item: &Value, completed: bool, replay: bool) {
+        let Some(id) = field(item, "id") else {
+            return;
+        };
+        let kind = item["type"].as_str().unwrap_or_default();
+        match kind {
+            "userMessage" if replay => {
+                let text = item["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|input| input["text"].as_str())
+                    .take(20)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.update(Update::Message(Message {
+                    role: Role::User,
+                    id: Some(id),
+                    text: bounded(&text, 48 * 1024),
+                }))
+                .await;
+            }
+            "agentMessage" if completed && (replay || !self.streamed.contains(&id)) => {
+                self.update(Update::Message(Message {
+                    role: Role::Agent,
+                    id: Some(id),
+                    text: bounded(item["text"].as_str().unwrap_or_default(), 48 * 1024),
+                }))
+                .await;
+            }
+            "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => {
+                let title = match kind {
+                    "commandExecution" => item["command"].as_str().unwrap_or("Command"),
+                    "fileChange" => "File changes",
+                    "mcpToolCall" => item["tool"].as_str().unwrap_or("MCP tool"),
+                    _ => "Web search",
+                };
+                let changes = item["changes"].as_array().into_iter().flatten().take(32);
+                let locations: Vec<_> = changes
+                    .clone()
+                    .filter_map(|change| field(change, "path").map(|path| json!({"path":path})))
+                    .collect();
+                let output = if kind == "fileChange" {
+                    changes
+                        .filter_map(|change| change["diff"].as_str())
+                        .map(|diff| bounded(diff, 4096))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    item["aggregatedOutput"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let output: String = bounded(&output, 48 * 1024)
+                    .chars()
+                    .filter(|ch| !ch.is_control() || matches!(ch, '\t' | '\n'))
+                    .collect();
+                self.update(Update::Tool { id, fields: json!({
+                    "title": bounded(title, 220),
+                    "status": item["status"].as_str().unwrap_or(if completed { "completed" } else { "in progress" }),
+                    "locations": locations,
+                    "rawOutput": if let Some(exit) = item["exitCode"].as_i64() { format!("{output}\nExit {exit}") } else { output },
+                }) }).await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn approval(&mut self, id: Value, method: &str, params: &Value) -> Result<()> {
+        let in_thread =
+            self.thread.is_some() && params["threadId"].as_str() == self.thread.as_deref();
+        let in_turn = (self.turn.is_some() && params["turnId"].as_str() == self.turn.as_deref())
+            || self.starting_turn;
+        if matches!(
+            method,
+            "item/tool/requestUserInput" | "tool/requestUserInput"
+        ) {
+            if in_thread && in_turn && self.approvals.len() < 6 {
+                return self.form(id, params).await;
+            }
+            return self.send(json!({"id":id,"result":{"answers":{}}})).await;
+        }
+        let is_approval = matches!(
+            method,
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
+        );
+        if !is_approval {
+            return self
+                .send(
+                    json!({"id":id,"error":{"code":-32601,"message":"Unsupported client request"}}),
+                )
+                .await;
+        }
+        if !in_thread || !in_turn || self.approvals.len() >= 6 {
+            return self
+                .send(json!({"id":id,"result":{"decision":"cancel"}}))
+                .await;
+        }
+        let offered = params["availableDecisions"].as_array();
+        let options = [
+            ("accept", "Allow once"),
+            ("decline", "Decline"),
+            ("cancel", "Cancel"),
+        ]
+        .into_iter()
+        .filter(|(id, _)| offered.is_none_or(|list| list.iter().any(|value| value == *id)))
+        .map(|(id, label)| Choice {
+            value: json!(id),
+            label: label.into(),
+            description: String::new(),
+        })
+        .collect();
+        let network = &params["networkApprovalContext"];
+        let title = if !network.is_null() {
+            "Codex network access"
+        } else if method == "item/fileChange/requestApproval" {
+            "Codex file changes"
+        } else {
+            "Codex command execution"
+        };
+        let details = bounded(
+            &json!({
+                "command":params["command"],"cwd":params["cwd"],"reason":params["reason"],
+                "network":network,"grantRoot":params["grantRoot"],
+            })
+            .to_string(),
+            8192,
+        );
+        let (answer, response) = oneshot::channel();
+        self.events
+            .send(Event::Question(Question {
+                request: Interaction::Permission {
+                    title: title.into(),
+                    details,
+                    options,
+                },
+                answer,
+            }))
+            .await;
+        let allowed = offered.cloned();
+        let turn = self.turn.clone().or_else(|| field(params, "turnId"));
+        self.approvals.push(Box::pin(async move {
+            let decision = match response.await {
+                Ok(Decision::Selected(value))
+                    if matches!(value.as_str(), "accept" | "decline" | "cancel")
+                        && allowed
+                            .as_ref()
+                            .is_none_or(|list| list.iter().any(|allowed| *allowed == value)) =>
+                {
+                    value
+                }
+                _ => "cancel".into(),
+            };
+            (id, turn, json!({"decision":decision}))
+        }));
+        Ok(())
+    }
+    async fn form(&mut self, id: Value, params: &Value) -> Result<()> {
+        let mut properties = serde_json::Map::new();
+        let mut required = Vec::new();
+        for question in params["questions"].as_array().into_iter().flatten().take(6) {
+            let Some(key) = field(question, "id") else {
+                continue;
+            };
+            let mut property = json!({"type":"string","title":question["header"],"description":question["question"]});
+            if let Some(options) = question["options"]
+                .as_array()
+                .filter(|options| !options.is_empty())
+                && question["isOther"] != true
+            {
+                property["enum"] = json!(
+                    options
+                        .iter()
+                        .take(30)
+                        .filter_map(|option| field(option, "label"))
+                        .collect::<Vec<_>>()
+                );
+            }
+            if question["isSecret"] == true {
+                return self.send(json!({"id":id,"result":{"answers":{}}})).await;
+            }
+            required.push(key.clone());
+            properties.insert(key, property);
+        }
+        if required.is_empty() {
+            return self.send(json!({"id":id,"result":{"answers":{}}})).await;
+        }
+        let (answer, response) = oneshot::channel();
+        self.events
+            .send(Event::Question(Question {
+                request: Interaction::Form {
+                    message: "Codex needs input to continue.".into(),
+                    schema: json!({"type":"object","properties":properties,"required":required}),
+                },
+                answer,
+            }))
+            .await;
+        let turn = self.turn.clone().or_else(|| field(params, "turnId"));
+        self.approvals.push(Box::pin(async move {
+            let answers = if let Ok(Decision::Form(values)) = response.await {
+                values
+                    .into_iter()
+                    .filter(|(key, _)| required.contains(key))
+                    .map(|(key, value)| (key, json!({"answers":[value]})))
+                    .collect::<serde_json::Map<_, _>>()
+            } else {
+                Default::default()
+            };
+            (id, turn, json!({"answers":answers}))
+        }));
+        Ok(())
+    }
+}
+
+async fn drive(
+    wire: &mut Wire,
+    launch: Launch,
+    mut handle: Handle,
+    mode: CodexMode,
+) -> Result<Option<bool>> {
+    let init = wire.request("initialize", json!({"clientInfo":{"name":"oxide","title":"Oxide","version":env!("CARGO_PKG_VERSION")}})).await?;
+    wire.send(json!({"method":"initialized"})).await?;
+    wire.events
+        .send(Event::Connected {
+            version: bounded(
+                init["userAgent"].as_str().unwrap_or("Codex App Server"),
+                100,
+            ),
+            capabilities: Capabilities {
+                load: true,
+                list: true,
+                delete: false,
+                image: true,
+                embedded: false,
+            },
+            auth: vec![Auth {
+                id: "chatgpt".into(),
+                label: "Sign in with ChatGPT".into(),
+                description: "Open the official sign-in page in your browser".into(),
+                terminal: None,
+            }],
+        })
+        .await;
+    if mode == CodexMode::SignOut {
+        wire.request("account/logout", Value::Null).await?;
+        let account = wire
+            .request("account/read", json!({"refreshToken":false}))
+            .await?;
+        ensure!(
+            account.get("account").is_some_and(Value::is_null),
+            "Codex did not confirm sign-out"
+        );
+        return Ok(Some(false));
+    }
+    let mut config = Settings::default();
+    let mut ready = false;
+    let account_ready = if chatgpt_account(wire).await? {
+        match models(wire).await {
+            Ok(models) => {
+                config.models = models;
+                true
+            }
+            Err(error) if mode != CodexMode::SignIn => return Err(error),
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+    if account_ready || mode == CodexMode::CheckAccount {
+        if mode != CodexMode::Conversation {
+            return Ok(Some(account_ready));
+        }
+        setup(wire, &launch, &mut config).await?;
+        ready = true;
+    } else if mode == CodexMode::SignIn {
+        login(wire).await?;
+    } else {
+        wire.events
+            .send(Event::Error {
+                message: "Sign in to start using Codex".into(),
+                auth_required: true,
+            })
+            .await;
+    }
+    let mut deadline = tokio::time::Instant::now();
+    loop {
+        let idle = launch.idle.unwrap_or(Duration::from_secs(365 * 86400));
+        let event = tokio::select! {
+            message = wire.next() => {
+                let message = match message? {
+                    Incoming::Frame(message) => message,
+                    Incoming::Reply(reply) => { wire.send(reply).await?; continue; }
+                };
+                if message["method"] == "account/login/completed" && wire.login.is_some()
+                    && message["params"]["loginId"].as_str() == wire.login.as_deref()
+                {
+                    wire.login = None;
+                    if message["params"]["success"] == true {
+                        if mode == CodexMode::SignIn {
+                            wire.events.send(Event::CodexFinishingSignIn).await;
+                        }
+                        wait_for_chatgpt_account(wire).await?;
+                        config.models = models(wire).await?;
+                        if mode == CodexMode::SignIn {
+                            return Ok(Some(true));
+                        }
+                        if ready {
+                            let id = wire.thread.clone().context("Codex session is missing")?;
+                            wire.events.send(Event::Ready { id, replace_history: false, settings: config.choices() }).await;
+                        } else {
+                            setup(wire, &launch, &mut config).await?;
+                            ready = true;
+                        }
+                    } else {
+                        ensure!(mode != CodexMode::SignIn, "ChatGPT sign-in did not complete. Try again.");
+                        wire.events.send(Event::Error { message: "ChatGPT sign-in did not complete. Try again.".into(), auth_required: true }).await;
+                    }
+                } else {
+                    wire.dispatch(message).await?;
+                }
+                deadline = tokio::time::Instant::now();
+                continue;
+            }
+            command = handle.commands.recv() => command,
+            _ = tokio::time::sleep_until(deadline + idle), if wire.turn.is_none() && wire.login.is_none() => return Ok(None),
+            _ = tokio::time::sleep_until(deadline + Duration::from_secs(300)), if wire.login.is_some() => {
+                if let Some(id) = wire.login.take() {
+                    let _ = wire.request("account/login/cancel", json!({"loginId":id})).await;
+                }
+                ensure!(mode != CodexMode::SignIn, "ChatGPT sign-in timed out");
+                wire.events.send(Event::Error { message: "ChatGPT sign-in timed out".into(), auth_required: true }).await;
+                deadline = tokio::time::Instant::now();
+                continue;
+            }
+        };
+        let Some(command) = event else {
+            return Ok(None);
+        };
+        deadline = tokio::time::Instant::now();
+        let result = match command {
+            Command::Authenticate(method) if method == "chatgpt" && wire.login.is_none() => {
+                login(wire).await
+            }
+            Command::Prompt { text, attachments } if ready && wire.turn.is_none() => {
+                prompt(wire, &launch, &config, text, attachments).await
+            }
+            Command::Stop if wire.turn.is_some() => wire
+                .request(
+                    "turn/interrupt",
+                    json!({"threadId":wire.thread,"turnId":wire.turn}),
+                )
+                .await
+                .map(|_| ()),
+            Command::Setting { id, value } if ready && wire.turn.is_none() => {
+                let result = config.set(&id, value);
+                if result.is_ok() {
+                    wire.update(Update::Settings(config.choices())).await;
+                }
+                result
+            }
+            Command::History(cursor) if ready => history(wire, &launch, cursor).await,
+            _ => Err(anyhow::anyhow!(
+                "This action is unavailable in the current Codex session"
+            )),
+        };
+        if let Err(error) = result {
+            wire.events
+                .send(Event::Error {
+                    message: error.to_string(),
+                    auth_required: !ready,
+                })
+                .await;
+        }
+    }
+}
+
+async fn chatgpt_account(wire: &mut Wire) -> Result<bool> {
+    let result = wire
+        .request("account/read", json!({"refreshToken":false}))
+        .await?;
+    Ok(result["account"]["type"] == "chatgpt")
+}
+
+async fn wait_for_chatgpt_account(wire: &mut Wire) -> Result<()> {
+    // Older App Servers notify the client before reloading the account from disk.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !chatgpt_account(wire).await? {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
+    })
+    .await
+    .context("Browser sign-in finished, but Codex did not load the account in time")?
+}
+
+async fn models(wire: &mut Wire) -> Result<Vec<Value>> {
+    let result = wire
+        .request("model/list", json!({"limit":50,"includeHidden":false}))
+        .await?;
+    let models: Vec<_> = result["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| model["model"].as_str().is_some_and(|name| !name.is_empty()))
+        .cloned()
+        .collect();
+    ensure!(!models.is_empty(), "Codex did not return any usable models");
+    Ok(models)
+}
+
+async fn login(wire: &mut Wire) -> Result<()> {
+    let response = wire
+        .request(
+            "account/login/start",
+            json!({"type":"chatgpt","useHostedLoginSuccessPage":false}),
+        )
+        .await?;
+    wire.login = field(&response, "loginId");
+    let url = response["authUrl"]
+        .as_str()
+        .context("Codex did not provide a sign-in URL")?;
+    if !["https://auth.openai.com/", "https://chatgpt.com/"]
+        .iter()
+        .any(|prefix| url.starts_with(prefix))
+        || wire.login.is_none()
+        || url.chars().any(char::is_control)
+    {
+        if let Some(id) = wire.login.take() {
+            let _ = wire
+                .request("account/login/cancel", json!({"loginId":id}))
+                .await;
+        }
+        bail!("Codex returned an unexpected sign-in destination");
+    }
+    wire.events.send(Event::OpenLogin(url.to_owned())).await;
+    Ok(())
+}
+
+async fn setup(wire: &mut Wire, launch: &Launch, settings: &mut Settings) -> Result<()> {
+    let response = if let Some(id) = &launch.restore {
+        wire.request(
+            "thread/resume",
+            json!({"threadId":id,"excludeTurns":true,"cwd":launch.workspace.root,
+            "approvalPolicy":"on-request","sandbox":"workspace-write"}),
+        )
+        .await?
+    } else {
+        wire.request("thread/start", json!({"cwd":launch.workspace.root,"approvalPolicy":"on-request","sandbox":"workspace-write"})).await?
+    };
+    let id = field(&response["thread"], "id").context("Codex did not return a thread ID")?;
+    wire.thread = Some(id.clone());
+    settings.adopt_thread_model(&response)?;
+    let mut replay = false;
+    if launch.restore.is_some()
+        && let Ok(history) = wire
+            .request(
+                "thread/turns/list",
+                json!({"threadId":id,"limit":8,"sortDirection":"desc"}),
+            )
+            .await
+        && let Some(turns) = history["data"].as_array()
+    {
+        let mut items = Vec::new();
+        for turn in turns.iter().rev().take(8) {
+            if let Some(turn_items) = turn["items"].as_array().filter(|items| !items.is_empty()) {
+                items.extend(turn_items.iter().rev().take(48).rev().cloned());
+            } else if let Some(turn_id) = field(turn, "id")
+                && let Ok(page) = wire
+                    .request(
+                        "thread/items/list",
+                        json!({
+                            "threadId":id,"turnId":turn_id,"limit":36,"sortDirection":"desc"
+                        }),
+                    )
+                    .await
+                && let Some(turn_items) = page["data"].as_array()
+            {
+                items.extend(turn_items.iter().rev().cloned());
+            }
+        }
+        if !items.is_empty() {
+            wire.events.send(Event::ReplayStarted).await;
+            for item in items {
+                wire.item(&item, true, true).await;
+            }
+            replay = true;
+        }
+    }
+    wire.events
+        .send(Event::Ready {
+            id,
+            replace_history: replay,
+            settings: settings.choices(),
+        })
+        .await;
+    Ok(())
+}
+
+async fn prompt(
+    wire: &mut Wire,
+    launch: &Launch,
+    config: &Settings,
+    text: String,
+    attachments: Vec<Attachment>,
+) -> Result<()> {
+    let mut input = vec![json!({"type":"text","text":text})];
+    let mut images = None;
+    for (index, attachment) in attachments.into_iter().enumerate() {
+        match attachment {
+            Attachment::Text { label, text, .. } => {
+                input.push(json!({"type":"text","text":format!("{label}\n{text}")}))
+            }
+            Attachment::Image { mime, data, .. } => {
+                let extension = if mime == "image/png" { "png" } else { "jpg" };
+                if images.is_none() {
+                    images = Some(tempfile::tempdir()?);
+                }
+                let path = images
+                    .as_ref()
+                    .context("Could not stage images")?
+                    .path()
+                    .join(format!("{index}.{extension}"));
+                std::fs::write(&path, data)?;
+                input.push(json!({"type":"localImage","path":path}));
+            }
+        }
+    }
+    wire.events.send(Event::PromptStarted(text)).await;
+    wire.starting_turn = true;
+    wire.images = images;
+    wire.streamed.clear();
+    let mut params = json!({"threadId":wire.thread,"input":input,"cwd":launch.workspace.root,
+        "approvalPolicy":"on-request","sandboxPolicy":if config.read_only {
+            json!({"type":"readOnly","networkAccess":false})
+        } else { json!({"type":"workspaceWrite","writableRoots":[launch.workspace.root],"networkAccess":false}) }
+    });
+    if let Some(model) = &config.model {
+        params["model"] = json!(model);
+    }
+    if let Some(effort) = &config.effort {
+        params["effort"] = json!(effort);
+    }
+    let result = wire.request("turn/start", params).await;
+    if wire.starting_turn {
+        wire.starting_turn = false;
+        if let Ok(response) = &result {
+            wire.turn = field(&response["turn"], "id");
+        } else {
+            wire.images = None;
+        }
+    }
+    result.map(|_| ())
+}
+
+async fn history(wire: &mut Wire, launch: &Launch, cursor: Option<String>) -> Result<()> {
+    let response = wire
+        .request(
+            "thread/list",
+            json!({"cwd":launch.workspace.root,"limit":30,
+        "cursor":cursor,"sourceKinds":["appServer","vscode","cli"]}),
+        )
+        .await?;
+    let items = response["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(30)
+        .filter(|thread| {
+            thread["cwd"]
+                .as_str()
+                .is_some_and(|cwd| Path::new(cwd) == launch.workspace.root)
+        })
+        .filter_map(|thread| {
+            Some(HistoryItem {
+                agent: launch.spec.id.clone(),
+                workspace: launch.workspace.root.clone(),
+                id: field(thread, "id")?,
+                title: bounded(
+                    thread["name"]
+                        .as_str()
+                        .or_else(|| thread["preview"].as_str())
+                        .unwrap_or("Codex conversation"),
+                    120,
+                ),
+                native_codex: true,
+                resumable: true,
+                messages: Default::default(),
+            })
+        })
+        .collect();
+    wire.events
+        .send(Event::History {
+            items,
+            next: field(&response, "nextCursor"),
+        })
+        .await;
+    Ok(())
+}
+
+#[derive(Default)]
+struct Settings {
+    model: Option<String>,
+    effort: Option<String>,
+    models: Vec<Value>,
+    read_only: bool,
+}
+
+impl Settings {
+    fn adopt_thread_model(&mut self, response: &Value) -> Result<()> {
+        let model = self
+            .models
+            .iter()
+            .find(|model| model["model"] == response["model"])
+            .or_else(|| self.models.iter().find(|model| model["isDefault"] == true))
+            .or_else(|| self.models.first())
+            .context("Codex did not return any usable models")?;
+        self.model = field(model, "model");
+        self.effort = if model["model"] == response["model"]
+            && self
+                .efforts()
+                .any(|effort| effort["reasoningEffort"] == response["reasoningEffort"])
+        {
+            field(response, "reasoningEffort")
+        } else {
+            field(model, "defaultReasoningEffort")
+        };
+        Ok(())
+    }
+
+    fn efforts(&self) -> impl Iterator<Item = &Value> {
+        self.models
+            .iter()
+            .find(|model| model["model"].as_str() == self.model.as_deref())
+            .and_then(|model| model["supportedReasoningEfforts"].as_array())
+            .into_iter()
+            .flatten()
+    }
+
+    fn set(&mut self, id: &str, value: Value) -> Result<()> {
+        match id {
+            "model" => {
+                let model = self
+                    .models
+                    .iter()
+                    .find(|model| model["model"] == value)
+                    .context("Unknown Codex model")?;
+                self.model = field(model, "model");
+                self.effort = field(model, "defaultReasoningEffort");
+            }
+            "thought_level" => {
+                ensure!(
+                    self.efforts()
+                        .any(|effort| effort["reasoningEffort"] == value),
+                    "Unsupported reasoning effort"
+                );
+                self.effort = value.as_str().map(str::to_owned);
+            }
+            "mode" if value == "read-only" || value == "workspace-write" => {
+                self.read_only = value == "read-only"
+            }
+            _ => bail!("Unknown Codex setting"),
+        }
+        Ok(())
+    }
+
+    fn choices(&self) -> Vec<Setting> {
+        let choice = |value: String, label: String| Choice {
+            value: json!(value),
+            label,
+            description: String::new(),
+        };
+        let mut result = vec![Setting {
+            id: "mode".into(),
+            label: "Access".into(),
+            description: "Codex workspace access".into(),
+            category: "mode".into(),
+            current: json!(if self.read_only {
+                "read-only"
+            } else {
+                "workspace-write"
+            }),
+            choices: vec![
+                choice("workspace-write".into(), "Workspace write".into()),
+                choice("read-only".into(), "Read only".into()),
+            ],
+        }];
+        for (id, label, current, options) in [
+            (
+                "model",
+                "Model",
+                &self.model,
+                self.models
+                    .iter()
+                    .filter_map(|model| {
+                        let id = field(model, "model")?;
+                        let name = field(model, "displayName").unwrap_or_else(|| id.clone());
+                        Some(choice(id, name))
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "thought_level",
+                "Reasoning effort",
+                &self.effort,
+                self.efforts()
+                    .filter_map(|item| {
+                        let value = field(item, "reasoningEffort")?;
+                        Some(choice(value.clone(), value))
+                    })
+                    .collect(),
+            ),
+        ] {
+            if !options.is_empty() {
+                result.push(Setting {
+                    id: id.into(),
+                    label: label.into(),
+                    description: String::new(),
+                    category: id.into(),
+                    current: json!(current),
+                    choices: options,
+                });
+            }
+        }
+        result
+    }
+}
+
+fn field(value: &Value, name: &str) -> Option<String> {
+    value[name].as_str().map(str::to_owned)
+}
+
+fn bounded(text: &str, max: usize) -> String {
+    text[..text.floor_char_boundary(text.len().min(max))].to_owned()
+}
+
+fn clean_error(value: &Value) -> String {
+    let message = value.as_str().unwrap_or("Request failed");
+    let envelope = message
+        .starts_with('{')
+        .then(|| serde_json::from_str::<Value>(message).ok())
+        .flatten();
+    envelope
+        .as_ref()
+        .and_then(|body| body["error"]["message"].as_str())
+        .unwrap_or(message)
+        .split_whitespace()
+        .take(100)
+        .map(|word| {
+            if word.contains("sk-") || word.contains("eyJ") || word.contains("code=") {
+                "[redacted]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(650)
+        .collect()
+}

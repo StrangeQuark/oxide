@@ -308,6 +308,7 @@ async fn restoration_replaces_cache_and_live_user_echo_is_deduplicated() {
             id: "fixture-id".into(),
             title: "Earlier".into(),
             resumable: true,
+            native_codex: false,
             messages: [oxide_ide::agents::events::Message {
                 role: Role::User,
                 text: "Replay prompt".into(),
