@@ -1,15 +1,17 @@
 use super::{
     backend::{AgentBackend, Attachment, Command, Emitter, Handle, Launch},
+    changes::{self, FileChange},
     events::{
-        Auth, Capabilities, Choice, Decision, Event, HistoryItem, Interaction, Message, Question,
-        Role, Setting, Update,
+        Auth, Capabilities, Choice, Decision, Event, HistoryItem, Interaction, Message,
+        MessagePhase, Question, Role, Setting, Update,
     },
+    session::conversation_title,
 };
 use crate::process::ProcessGroup;
 use anyhow::{Context, Result, bail, ensure};
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path, process::Stdio, time::Duration};
+use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncWriteExt, BufWriter},
     process::{ChildStdin, ChildStdout, Command as Process},
@@ -115,7 +117,6 @@ async fn run(launch: Launch, handle: Handle, mode: CodexMode) -> Result<Option<b
         turn: None,
         login: None,
         starting_turn: false,
-        streamed: HashSet::new(),
         images: None,
     };
     let result = tokio::select! {
@@ -155,7 +156,6 @@ struct Wire {
     turn: Option<String>,
     login: Option<String>,
     starting_turn: bool,
-    streamed: HashSet<String>,
     images: Option<tempfile::TempDir>,
 }
 
@@ -223,11 +223,18 @@ impl Wire {
             return Ok(());
         }
         match method {
+            "thread/name/updated"
+                if self.thread.is_some()
+                    && params["threadId"].as_str() == self.thread.as_deref() =>
+            {
+                if let Some(name) = field(params, "threadName") {
+                    self.update(Update::Title(name)).await;
+                }
+            }
             "turn/started" if self.starting_turn => self.turn = field(&params["turn"], "id"),
             "turn/completed" if self.starting_turn || self.turn.is_some() => {
                 self.turn = None;
                 self.starting_turn = false;
-                self.streamed.clear();
                 self.images = None;
                 self.approvals.clear();
                 let turn = &params["turn"];
@@ -246,31 +253,32 @@ impl Wire {
                 }
             }
             "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" => {
-                let id = field(params, "itemId");
-                if let Some(id) = &id
-                    && self.streamed.len() < 512
-                {
-                    self.streamed.insert(id.clone());
-                }
                 let role = if method == "item/agentMessage/delta" {
                     Role::Agent
                 } else {
                     Role::Thought
                 };
-                self.update(Update::Message(Message {
+                self.update(Update::Message(Message::new(
                     role,
-                    id,
-                    text: bounded(params["delta"].as_str().unwrap_or_default(), 48 * 1024),
-                }))
+                    bounded(params["delta"].as_str().unwrap_or_default(), 48 * 1024),
+                    field(params, "itemId"),
+                )))
                 .await;
             }
             "item/started" | "item/completed" => {
-                self.item(&params["item"], method == "item/completed", false)
+                if params["item"]["type"] == "fileChange"
+                    && !self.is_current_turn(&params["turnId"])
+                {
+                    return Ok(());
+                }
+                self.item(&params["item"], method == "item/completed", false, None)
                     .await
             }
-            "turn/diff/updated" => {
-                self.update(Update::Tool { id: format!("diff-{}", params["turnId"]),
-                    fields: json!({"title":"Turn diff","status":"completed","rawOutput":bounded(params["diff"].as_str().unwrap_or_default(), 48 * 1024)}) }).await;
+            "turn/diff/updated" if self.is_current_turn(&params["turnId"]) => {
+                if let Some(diff) = params["diff"].as_str() {
+                    self.update(Update::TurnDiff(changes::turn_diff(diff)))
+                        .await;
+                }
             }
             "turn/plan/updated" => {
                 let plan: Vec<_> = params["plan"].as_array().into_iter().flatten().take(40).map(|step| json!({
@@ -288,7 +296,13 @@ impl Wire {
         self.events.send(Event::Update(update)).await;
     }
 
-    async fn item(&mut self, item: &Value, completed: bool, replay: bool) {
+    fn is_current_turn(&self, id: &Value) -> bool {
+        self.turn
+            .as_deref()
+            .map_or(self.starting_turn, |turn| id.as_str() == Some(turn))
+    }
+
+    async fn item(&mut self, item: &Value, completed: bool, replay: bool, started_at: Option<u64>) {
         let Some(id) = field(item, "id") else {
             return;
         };
@@ -303,20 +317,49 @@ impl Wire {
                     .take(20)
                     .collect::<Vec<_>>()
                     .join("\n");
-                self.update(Update::Message(Message {
-                    role: Role::User,
-                    id: Some(id),
-                    text: bounded(&text, 48 * 1024),
-                }))
-                .await;
+                let mut message = Message::new(Role::User, bounded(&text, 48 * 1024), Some(id));
+                message.sent_at = item["startedAt"].as_u64().or(started_at);
+                self.update(Update::Message(message)).await;
             }
-            "agentMessage" if completed && (replay || !self.streamed.contains(&id)) => {
-                self.update(Update::Message(Message {
-                    role: Role::Agent,
-                    id: Some(id),
-                    text: bounded(item["text"].as_str().unwrap_or_default(), 48 * 1024),
-                }))
-                .await;
+            "agentMessage" => {
+                let text = if completed {
+                    item["text"].as_str().unwrap_or_default()
+                } else {
+                    ""
+                };
+                let mut message = Message::new(Role::Agent, bounded(text, 48 * 1024), Some(id));
+                message.phase = match item["phase"].as_str() {
+                    Some("commentary") => MessagePhase::Commentary,
+                    Some("partial_answer") => MessagePhase::PartialAnswer,
+                    Some("final_answer") => MessagePhase::FinalAnswer,
+                    _ => MessagePhase::Unknown,
+                };
+                if completed && !replay {
+                    self.update(Update::MessageComplete(message)).await;
+                } else if completed || message.phase != MessagePhase::Unknown {
+                    self.update(Update::Message(message)).await;
+                }
+            }
+            "reasoning" if completed => {
+                let summary = item["summary"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .take(24)
+                    .map(|section| bounded(section, 4096))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if !summary.is_empty() {
+                    let message =
+                        Message::new(Role::Thought, bounded(&summary, 48 * 1024), Some(id));
+                    self.update(if replay {
+                        Update::Message(message)
+                    } else {
+                        Update::MessageComplete(message)
+                    })
+                    .await;
+                }
             }
             "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => {
                 let title = match kind {
@@ -330,27 +373,44 @@ impl Wire {
                     .clone()
                     .filter_map(|change| field(change, "path").map(|path| json!({"path":path})))
                     .collect();
-                let output = if kind == "fileChange" {
-                    changes
-                        .filter_map(|change| change["diff"].as_str())
-                        .map(|diff| bounded(diff, 4096))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                } else {
-                    item["aggregatedOutput"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned()
-                };
-                let output: String = bounded(&output, 48 * 1024)
-                    .chars()
-                    .filter(|ch| !ch.is_control() || matches!(ch, '\t' | '\n'))
-                    .collect();
+                if kind == "fileChange" && completed && item["status"] == "completed" {
+                    let files = item["changes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .take(changes::MAX_FILES)
+                        .filter_map(|change| {
+                            let kind = &change["kind"];
+                            let moved = kind["movePath"]
+                                .as_str()
+                                .or_else(|| kind["move_path"].as_str());
+                            FileChange::from_item(
+                                Path::new(moved.or_else(|| change["path"].as_str())?).into(),
+                                change["diff"].as_str().unwrap_or_default(),
+                                kind["type"]
+                                    .as_str()
+                                    .or_else(|| kind.as_str())
+                                    .unwrap_or_default(),
+                                moved.is_some(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if !files.is_empty() {
+                        self.update(Update::FileChanges(files)).await;
+                    }
+                }
+                let output = item["aggregatedOutput"].as_str().map(|text| {
+                    bounded(text, 48 * 1024)
+                        .chars()
+                        .filter(|ch| !ch.is_control() || matches!(ch, '\t' | '\n'))
+                        .collect::<String>()
+                });
                 self.update(Update::Tool { id, fields: json!({
                     "title": bounded(title, 220),
                     "status": item["status"].as_str().unwrap_or(if completed { "completed" } else { "in progress" }),
+                    "query": item["query"].as_str().map(|query| bounded(query, 512)),
                     "locations": locations,
-                    "rawOutput": if let Some(exit) = item["exitCode"].as_i64() { format!("{output}\nExit {exit}") } else { output },
+                    "rawOutput": if let Some(exit) = item["exitCode"].as_i64() { Some(format!("{}\nExit {exit}", output.as_deref().unwrap_or_default())) } else { output },
                 }) }).await;
             }
             _ => {}
@@ -740,6 +800,9 @@ async fn setup(wire: &mut Wire, launch: &Launch, settings: &mut Settings) -> Res
     };
     let id = field(&response["thread"], "id").context("Codex did not return a thread ID")?;
     wire.thread = Some(id.clone());
+    if let Some(name) = field(&response["thread"], "name") {
+        wire.update(Update::Title(name)).await;
+    }
     settings.adopt_thread_model(&response)?;
     let mut replay = false;
     if launch.restore.is_some()
@@ -751,28 +814,39 @@ async fn setup(wire: &mut Wire, launch: &Launch, settings: &mut Settings) -> Res
             .await
         && let Some(turns) = history["data"].as_array()
     {
-        let mut items = Vec::new();
+        let mut pages = Vec::new();
         for turn in turns.iter().rev().take(8) {
-            if let Some(turn_items) = turn["items"].as_array().filter(|items| !items.is_empty()) {
-                items.extend(turn_items.iter().rev().take(48).rev().cloned());
-            } else if let Some(turn_id) = field(turn, "id")
-                && let Ok(page) = wire
-                    .request(
-                        "thread/items/list",
-                        json!({
-                            "threadId":id,"turnId":turn_id,"limit":36,"sortDirection":"desc"
-                        }),
-                    )
-                    .await
-                && let Some(turn_items) = page["data"].as_array()
-            {
-                items.extend(turn_items.iter().rev().cloned());
+            let items: Vec<_> =
+                if let Some(items) = turn["items"].as_array().filter(|items| !items.is_empty()) {
+                    items.iter().rev().take(48).rev().cloned().collect()
+                } else if let Some(turn_id) = field(turn, "id")
+                    && let Ok(page) = wire
+                        .request(
+                            "thread/items/list",
+                            json!({
+                                "threadId":id,"turnId":turn_id,"limit":36,"sortDirection":"desc"
+                            }),
+                        )
+                        .await
+                    && let Some(items) = page["data"].as_array()
+                {
+                    items.iter().rev().cloned().collect()
+                } else {
+                    continue;
+                };
+            if !items.is_empty() {
+                pages.push((turn["startedAt"].as_u64(), items));
             }
         }
-        if !items.is_empty() {
+        if !pages.is_empty() {
             wire.events.send(Event::ReplayStarted).await;
-            for item in items {
-                wire.item(&item, true, true).await;
+            for (index, (started_at, items)) in pages.into_iter().enumerate() {
+                if index != 0 {
+                    wire.update(Update::ReplayTurn).await;
+                }
+                for item in items {
+                    wire.item(&item, true, true, started_at).await;
+                }
             }
             replay = true;
         }
@@ -819,7 +893,6 @@ async fn prompt(
     wire.events.send(Event::PromptStarted(text)).await;
     wire.starting_turn = true;
     wire.images = images;
-    wire.streamed.clear();
     let (approval, sandbox) = match config.access {
         Access::ReadOnly => (
             "on-request",
@@ -875,12 +948,16 @@ async fn history(wire: &mut Wire, launch: &Launch, cursor: Option<String>) -> Re
                 agent: launch.spec.id.clone(),
                 workspace: launch.workspace.root.clone(),
                 id: field(thread, "id")?,
-                title: bounded(
+                title: conversation_title(
                     thread["name"]
                         .as_str()
-                        .or_else(|| thread["preview"].as_str())
+                        .filter(|name| !name.trim().is_empty())
+                        .or_else(|| {
+                            thread["preview"]
+                                .as_str()
+                                .filter(|preview| !preview.trim().is_empty())
+                        })
                         .unwrap_or("Codex conversation"),
-                    120,
                 ),
                 native_codex: true,
                 resumable: true,

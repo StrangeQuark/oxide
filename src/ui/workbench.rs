@@ -585,11 +585,7 @@ impl Ide {
         }
         self.report(result);
         if let Some((title, lines)) = diff {
-            self.show_dialog(Dialog::Diff {
-                title,
-                lines,
-                reverse: None,
-            });
+            self.show_dialog(Dialog::Diff { title, lines });
         }
     }
 

@@ -311,9 +311,8 @@ async fn restoration_replaces_cache_and_live_user_echo_is_deduplicated() {
             resumable: true,
             native_codex: false,
             messages: [oxide_ide::agents::events::Message {
-                role: Role::User,
-                text: "Replay prompt".into(),
-                id: None,
+                sent_at: Some(1_765_123_200),
+                ..oxide_ide::agents::events::Message::new(Role::User, "Replay prompt".into(), None)
             }]
             .into_iter()
             .collect(),
@@ -337,6 +336,7 @@ async fn restoration_replaces_cache_and_live_user_echo_is_deduplicated() {
             .count(),
         1
     );
+    assert_eq!(thread.transcript.messages[0].sent_at, Some(1_765_123_200));
     assert_eq!(thread.transcript.tools.len(), 1);
     test.prompt(1, "malformed");
     loop {

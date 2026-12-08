@@ -1,4 +1,4 @@
-use super::{accent, heading, primary, workbench::diff_color};
+use super::{accent, agent::diff_counts, heading, primary, workbench::diff_color};
 use crate::{
     agents::{
         backend::Command,
@@ -346,42 +346,64 @@ impl Ide {
                         self.report(result);
                     }
                 }
-                Dialog::Diff { title, lines, reverse } => {
+                Dialog::Diff { title, lines } => {
                     ui.heading(title.as_str());
-                    if lines.is_empty() { ui.weak("No text changes"); }
+                    copy_diff(ui, lines);
+                    diff_lines(ui, lines, ui.scope_id());
+                }
+                Dialog::TurnDiff { key, turn, file } => {
+                    ui.heading("Changes in this reply");
                     let mut open = None;
-                    ui.horizontal(|ui| {
-                        if let Some((key, edit)) = reverse {
-                            if ui.link(edit.path.display().to_string()).clicked() { open = Some(edit.path.clone()); }
-                            if ui.button("Reverse edit…").clicked() {
-                                next = Some(Dialog::Reverse(*key, edit.clone()));
-                                keep = false;
+                    if let Some(changes) = self.thread_index(*key)
+                        .and_then(|index| self.conversations[index].transcript.changes.get(turn))
+                        .filter(|changes| !changes.files.is_empty())
+                    {
+                        let workspace = self.workspace.as_ref().map(|workspace| workspace.root.as_path());
+                        *file = (*file).min(changes.files.len() - 1);
+                        egui::ComboBox::from_id_salt("turn-diff-file")
+                            .width(ui.available_width().min(480.0))
+                            .selected_text(changes.files[*file].path_in(workspace).display().to_string())
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                for (index, changed) in changes.files.iter().enumerate() {
+                                    ui.selectable_value(file, index, changed.path_in(workspace).display().to_string());
+                                }
+                            });
+                        let selected = &changes.files[*file];
+                        ui.horizontal(|ui| {
+                            diff_counts(ui, selected.added, selected.removed);
+                            copy_diff(ui, &selected.lines);
+                            if let Some(edit) = &selected.undo {
+                                if ui.button("Open file").clicked() {
+                                    open = Some(edit.path.clone());
+                                }
+                                if ui.button("Undo edit…").clicked() {
+                                    next = Some(Dialog::Reverse { key: *key, turn: *turn, edit: edit.clone() });
+                                    keep = false;
+                                }
                             }
-                        }
-                        if ui.button("Copy diff").clicked() {
-                            ctx.copy_text(lines.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n"));
-                        }
-                    });
+                        });
+                        diff_lines(ui, &selected.lines, ui.scope_id().with((*key, *turn, *file)));
+                    } else {
+                        ui.weak("No changes available for this reply");
+                    }
                     if let Some(path) = open {
                         let result = self.open_doc(path, None);
                         self.report(result);
                         keep = false;
                     }
-                    ScrollArea::both().max_height(500.0).show_rows(ui, 19.0, lines.len(), |ui, rows| {
-                        for (tag, line) in &lines[rows] {
-                            ui.label(RichText::new(line).monospace().color(diff_color(ui, *tag)));
-                        }
-                    });
                 }
-                Dialog::Reverse(key, edit) => {
+                Dialog::Reverse { key, turn, edit } => {
                     ui.heading("Reverse this agent edit?");
                     ui.monospace(edit.path.display().to_string());
                     ui.label("Oxide will check that the file still matches the agent’s last client write.");
                     if ui.button("Reverse edit").clicked() {
                         let result = self.workspace().and_then(|workspace| workspace.reverse(edit));
                         if result.is_ok() {
-                            if let Some(index) = self.thread_index(*key) {
-                                self.conversations[index].changes.retain(|change| change.path != edit.path);
+                            if let Some(index) = self.thread_index(*key)
+                                && let Some(changes) = self.conversations[index].transcript.changes.get_mut(turn)
+                            {
+                                changes.files.retain(|change| change.path != edit.path);
                             }
                             keep = false;
                         }
@@ -501,6 +523,35 @@ impl Ide {
             let _ = pending.question.answer.send(action);
         }
     }
+}
+
+fn copy_diff(ui: &mut Ui, lines: &crate::git::Diff) {
+    if ui.button("Copy diff").clicked() {
+        ui.ctx().copy_text(
+            lines
+                .iter()
+                .map(|(_, line)| line.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+}
+
+fn diff_lines(ui: &mut Ui, lines: &crate::git::Diff, id: egui::Id) {
+    if lines.is_empty() {
+        ui.weak("No text changes");
+        return;
+    }
+    ScrollArea::both().id_salt(id).max_height(500.0).show_rows(
+        ui,
+        19.0,
+        lines.len(),
+        |ui, rows| {
+            for (tag, line) in &lines[rows] {
+                ui.label(RichText::new(line).monospace().color(diff_color(ui, *tag)));
+            }
+        },
+    );
 }
 
 fn text_field(ui: &mut Ui, text: &mut String, hint: &str, focus: bool) -> bool {

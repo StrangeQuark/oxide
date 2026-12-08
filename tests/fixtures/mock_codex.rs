@@ -70,8 +70,11 @@ pub fn run() {
                     .unwrap_or("fixture-thread")
                     .to_owned();
                 assert_eq!(params["approvalPolicy"], "on-request");
+                let name = params["threadId"]
+                    .as_str()
+                    .map(|_| "A Codex conversation name restored with its original wording");
                 reply(
-                    json!({"thread":{"id":thread},"model":"unavailable-configured-model","reasoningEffort":"high"}),
+                    json!({"thread":{"id":thread,"name":name},"model":"unavailable-configured-model","reasoningEffort":"high"}),
                 );
             }
             Some("model/list") if mode == "empty-models" => reply(json!({"data":[]})),
@@ -119,10 +122,13 @@ pub fn run() {
                 }});
                 println!("{request}");
             }
-            Some("thread/turns/list") => reply(json!({"data":[{"id":"fixture-turn","items":[
-                {"id":"user-item","type":"userMessage","content":[{"type":"text","text":"Saved Codex prompt"}]},
-                {"id":"agent-item","type":"agentMessage","text":"Saved Codex response"}
-            ]}]})),
+            Some("thread/turns/list") => reply(
+                json!({"data":[{"id":"fixture-turn","startedAt":1765123200,"items":[
+                    {"id":"user-item","type":"userMessage","content":[{"type":"text","text":"Saved Codex prompt"}]},
+                    {"id":"reason","type":"reasoning","summary":["Saved summary"],"content":["Private fixture text"]},
+                    {"id":"agent-item","type":"agentMessage","phase":"final_answer","text":"Saved Codex response"}
+                ]}]}),
+            ),
             Some("turn/interrupt") => {
                 assert_eq!(params["turnId"], "fixture-turn");
                 reply(json!({}));
@@ -133,6 +139,32 @@ pub fn run() {
             }
             None if id == "fixture-approval" => {
                 assert_eq!(value["result"]["decision"], "decline");
+                let item = |kind, item| {
+                    notify(
+                        kind,
+                        json!({"threadId":thread,"turnId":"fixture-turn","item":item}),
+                    )
+                };
+                item(
+                    "item/completed",
+                    json!({"id":"intro","type":"agentMessage","text":"I'll check.","phase":"commentary"}),
+                );
+                notify(
+                    "item/reasoning/summaryTextDelta",
+                    json!({"threadId":thread,"turnId":"fixture-turn","itemId":"reason","delta":"Checking sources"}),
+                );
+                item(
+                    "item/started",
+                    json!({"id":"search","type":"webSearch","query":"fixture search"}),
+                );
+                item(
+                    "item/completed",
+                    json!({"id":"reason","type":"reasoning","summary":["Checking sources","Sources verified"],"content":["Private fixture text"]}),
+                );
+                item(
+                    "item/started",
+                    json!({"id":"agent-item","type":"agentMessage","text":"","phase":"final_answer"}),
+                );
                 notify(
                     "item/agentMessage/delta",
                     json!({"threadId":thread,"turnId":"fixture-turn",
@@ -141,7 +173,30 @@ pub fn run() {
                 notify(
                     "item/completed",
                     json!({"threadId":thread,"turnId":"fixture-turn",
-                    "item":{"id":"agent-item","type":"agentMessage","text":"Native response"}}),
+                    "item":{"id":"agent-item","type":"agentMessage","text":"Native response","phase":"final_answer"}}),
+                );
+                notify(
+                    "turn/diff/updated",
+                    json!({
+                        "threadId":thread,"turnId":"fixture-turn",
+                        "diff":"diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-old\n+new\n"
+                    }),
+                );
+                notify(
+                    "turn/diff/updated",
+                    json!({"threadId":thread,"turnId":"other-turn","diff":""}),
+                );
+                notify(
+                    "thread/name/updated",
+                    json!({"threadId":"other-thread","threadName":"Ignore unrelated name"}),
+                );
+                notify(
+                    "thread/name/updated",
+                    json!({"threadId":thread,"threadName":"A Codex conversation title longer than the old cutoff"}),
+                );
+                item(
+                    "item/completed",
+                    json!({"id":"search","type":"webSearch","query":"fixture search"}),
                 );
             }
             _ => reply(json!({})),

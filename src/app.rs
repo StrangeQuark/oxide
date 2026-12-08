@@ -2,10 +2,10 @@ use crate::{
     agents::{
         CodexMode,
         backend::{Attachment, Command, Launch},
-        events::{AuthTerminal, Event, HistoryItem, Question},
+        events::{AuthTerminal, Event, HistoryItem, Question, Update},
         install,
         manager::AgentManager,
-        session::Conversation,
+        session::{Conversation, Draft},
     },
     config::{self, Config, Locations, Preferences, WorkspaceState},
     diagnostics,
@@ -85,9 +85,17 @@ pub enum Dialog {
     Diff {
         title: String,
         lines: git::Diff,
-        reverse: Option<(u64, crate::workspace::Edit)>,
     },
-    Reverse(u64, crate::workspace::Edit),
+    TurnDiff {
+        key: u64,
+        turn: u64,
+        file: usize,
+    },
+    Reverse {
+        key: u64,
+        turn: u64,
+        edit: crate::workspace::Edit,
+    },
     Auth {
         key: u64,
         method: AuthTerminal,
@@ -162,6 +170,7 @@ pub struct Ide {
     pub agent: String,
     pub conversations: Vec<Conversation>,
     pub thread: Option<u64>,
+    pub new_draft: Draft,
     pub history: VecDeque<HistoryItem>,
     pub questions: VecDeque<Pending>,
     pub history_open: bool,
@@ -214,8 +223,12 @@ impl Ide {
         let prefs: Preferences =
             config::load_json(&locations.state.join("preferences.json"), 512 * 1024)
                 .unwrap_or_default();
-        let history = config::load_json(&locations.state.join("conversations.json"), STATE_LIMIT)
-            .unwrap_or_default();
+        let mut history: VecDeque<HistoryItem> =
+            config::load_json(&locations.state.join("conversations.json"), STATE_LIMIT)
+                .unwrap_or_default();
+        history
+            .iter_mut()
+            .for_each(HistoryItem::repair_legacy_title);
         let ctx = cc.egui_ctx.clone();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -249,6 +262,7 @@ impl Ide {
             agent: "codex".into(),
             conversations: Vec::new(),
             thread: None,
+            new_draft: Draft::default(),
             history,
             questions: VecDeque::new(),
             history_open: false,
@@ -426,6 +440,7 @@ impl Ide {
         self.conversations.clear();
         self.auth_reconnect.clear();
         self.thread = None;
+        self.new_draft = Draft::default();
         self.questions.clear();
         for doc in &self.docs {
             doc.forget_widget(&self.ctx);
@@ -875,9 +890,10 @@ impl Ide {
         );
         for thread in self
             .conversations
-            .iter()
+            .iter_mut()
             .filter(|thread| thread.native_codex)
         {
+            thread.send_when_ready = false;
             self.manager.close(thread.key);
         }
         self.codex_account = CodexAccount::PreparingSignOut;
@@ -915,6 +931,15 @@ impl Ide {
     }
 
     pub fn new_conversation(&mut self, entry: Option<HistoryItem>) -> Result<()> {
+        self.open_conversation(entry, false)
+    }
+
+    pub fn send_new_conversation(&mut self) -> Result<()> {
+        validate_prompt(&self.new_draft.prompt)?;
+        self.open_conversation(None, true)
+    }
+
+    fn open_conversation(&mut self, entry: Option<HistoryItem>, send_draft: bool) -> Result<()> {
         let root = self.workspace()?.root.clone();
         let profile = entry
             .as_ref()
@@ -936,13 +961,23 @@ impl Ide {
             bail!("Close a conversation tab before opening another");
         }
         let key = self.sequence();
-        let conversation = Conversation::new(key, profile.clone(), entry.as_ref());
+        let mut conversation = Conversation::new(key, profile.clone(), entry.as_ref());
+        if send_draft {
+            conversation.draft = std::mem::take(&mut self.new_draft);
+            conversation.send_when_ready = true;
+        }
         self.history_open = false;
         self.thread = Some(key);
         self.agent = profile;
         self.conversations.push(conversation);
-        if entry.as_ref().is_none_or(|entry| entry.resumable) {
-            self.connect(key)?;
+        if entry.as_ref().is_none_or(|entry| entry.resumable)
+            && let Err(error) = self.connect(key)
+        {
+            if let Some(index) = self.thread_index(key) {
+                self.conversations[index].send_when_ready = false;
+                self.conversations[index].error = Some(error.to_string());
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -1297,8 +1332,17 @@ impl Ide {
         );
     }
 
-    pub fn attach_editor(&mut self, key: u64, selection: bool) -> Result<()> {
-        let index = self.thread_index(key).context("Choose a conversation")?;
+    pub fn draft_mut(&mut self, key: Option<u64>) -> Result<&mut Draft> {
+        match key {
+            Some(key) => {
+                let index = self.thread_index(key).context("Conversation was closed")?;
+                Ok(&mut self.conversations[index].draft)
+            }
+            None => Ok(&mut self.new_draft),
+        }
+    }
+
+    pub fn attach_editor(&mut self, key: Option<u64>, selection: bool) -> Result<()> {
         let doc = self
             .selected
             .and_then(|index| self.docs.get(index))
@@ -1321,20 +1365,16 @@ impl Ide {
         if text.len() > ATTACH_LIMIT {
             bail!("Text attachments are limited to 64 KiB each");
         }
-        add_attachment(
-            &mut self.conversations[index],
-            Attachment::Text { label, path, text },
-        )
+        add_attachment(self.draft_mut(key)?, Attachment::Text { label, path, text })
     }
 
-    pub fn attach_file(&mut self, key: u64, path: &Path) -> Result<()> {
-        let index = self.thread_index(key).context("Choose a conversation")?;
+    pub fn attach_file(&mut self, key: Option<u64>, path: &Path) -> Result<()> {
         let workspace = self.workspace()?;
         workspace.agent_path(path, false)?;
         let text = workspace.read(path, ATTACH_LIMIT)?;
         let label = workspace.relative(path)?.display().to_string();
         add_attachment(
-            &mut self.conversations[index],
+            self.draft_mut(key)?,
             Attachment::Text {
                 label,
                 path: Some(path.into()),
@@ -1349,24 +1389,18 @@ impl Ide {
         if !thread.ready || thread.busy {
             bail!("Wait until the agent is ready");
         }
-        if thread.prompt.trim().is_empty() {
-            bail!("Enter a prompt");
-        }
-        if thread.prompt.len() > 64 * 1024 {
-            bail!("The prompt exceeds 64 KiB");
-        }
+        validate_prompt(&thread.draft.prompt)?;
         self.manager.send(
             key,
             Command::Prompt {
-                text: thread.prompt.trim().into(),
-                attachments: thread.attachments.clone(),
+                text: thread.draft.prompt.trim().into(),
+                attachments: thread.draft.attachments.clone(),
             },
         )?;
-        thread.prompt.clear();
-        thread.attachments.clear();
+        thread.draft.prompt.clear();
+        thread.draft.attachments.clear();
         thread.busy = true;
         thread.error = None;
-        self.focus_prompt = true;
         Ok(())
     }
 
@@ -1541,9 +1575,13 @@ impl Ide {
                 }
             }
             event => {
+                let ready = matches!(event, Event::Ready { .. });
                 let cache = matches!(
                     event,
-                    Event::Ready { .. } | Event::PromptFinished(_) | Event::Disconnected(_)
+                    Event::Ready { .. }
+                        | Event::PromptFinished(_)
+                        | Event::Disconnected(_)
+                        | Event::Update(Update::Title(_))
                 );
                 if matches!(event, Event::Wrote(_) | Event::PromptFinished(_)) {
                     self.bump_git();
@@ -1552,6 +1590,13 @@ impl Ide {
                     self.questions.retain(|question| question.key != key);
                 }
                 self.conversations[index].apply(event);
+                if ready && std::mem::take(&mut self.conversations[index].send_when_ready) {
+                    let result = self.submit(key);
+                    if let Err(error) = &result {
+                        self.conversations[index].error = Some(error.to_string());
+                    }
+                    self.report(result);
+                }
                 if cache {
                     self.cache_thread(index);
                 }
@@ -1650,11 +1695,7 @@ impl Ide {
                 }
             }
             Task::Diff(title, result) => match result {
-                Ok(lines) => self.show_dialog(Dialog::Diff {
-                    title,
-                    lines,
-                    reverse: None,
-                }),
+                Ok(lines) => self.show_dialog(Dialog::Diff { title, lines }),
                 Err(error) => self.fail(error),
             },
             Task::Files(files) => self.files = Some(files),
@@ -1682,7 +1723,7 @@ impl Ide {
             Task::Image(key, result) => match result {
                 Ok(Some(image)) => {
                     if let Some(index) = self.thread_index(key) {
-                        let result = add_attachment(&mut self.conversations[index], image);
+                        let result = add_attachment(&mut self.conversations[index].draft, image);
                         self.report(result);
                     }
                 }
@@ -1908,19 +1949,29 @@ impl Ide {
     }
 }
 
-fn add_attachment(thread: &mut Conversation, attachment: Attachment) -> Result<()> {
-    if thread.attachments.len() >= 5 {
+fn validate_prompt(prompt: &str) -> Result<()> {
+    if prompt.trim().is_empty() {
+        bail!("Enter a prompt");
+    }
+    if prompt.len() > 64 * 1024 {
+        bail!("The prompt exceeds 64 KiB");
+    }
+    Ok(())
+}
+
+fn add_attachment(draft: &mut Draft, attachment: Attachment) -> Result<()> {
+    if draft.attachments.len() >= 5 {
         bail!("Attach up to five items per prompt");
     }
     if matches!(&attachment, Attachment::Image { .. })
-        && thread
+        && draft
             .attachments
             .iter()
             .any(|item| matches!(item, Attachment::Image { .. }))
     {
         bail!("Attach one image per prompt");
     }
-    thread.attachments.push(attachment);
+    draft.attachments.push(attachment);
     Ok(())
 }
 
