@@ -1,22 +1,27 @@
-use super::{accent, button, dialogs::parse_link, heading, markdown, primary};
+use super::{button, dialogs::parse_link, heading, markdown, primary};
 use crate::{
     agents::{
         backend::{Attachment, Command},
-        events::{HistoryItem, Role, Setting},
+        changes::TurnChanges,
+        events::{HistoryItem, Message, MessagePhase, Role, Setting},
+        session::{Conversation, NEW_CONVERSATION},
     },
     app::{CodexAccount, Dialog, Ide},
-    editor, git,
-    workspace::Edit,
+    git,
 };
 use eframe::egui::{
     self, Align, Button, Frame, Key, Layout, Margin, Modifiers, Panel, RichText, ScrollArea,
     TextEdit, Ui,
 };
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 enum Action {
     Send,
+    CancelSend,
     Stop,
     Connect,
     CancelSignIn,
@@ -27,8 +32,14 @@ enum Action {
     Image,
     Mention(PathBuf),
     Link(String),
-    Review(Edit),
-    Git,
+    ReviewChanges { turn: u64, file: usize },
+}
+
+const MESSAGE_ACTION_HEIGHT: f32 = 26.0;
+
+enum MessageIcon {
+    Copy,
+    Reasoning,
 }
 
 impl Ide {
@@ -98,21 +109,34 @@ impl Ide {
         }
         if start {
             let result = self.new_conversation(None);
+            if result.is_ok() {
+                self.focus_prompt = true;
+            }
             self.report(result);
         }
         let mut close_key = None;
         if !self.conversations.is_empty() {
+            let title_width = ui.available_width() - 32.0;
             ScrollArea::horizontal()
                 .id_salt("conversations")
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for thread in &self.conversations {
-                            let title: String = thread.title.chars().take(22).collect();
-                            if ui
-                                .selectable_label(self.thread == Some(thread.key), title)
-                                .on_hover_text(format!("{} · {}", thread.profile, thread.title))
-                                .clicked()
-                            {
+                            let selected = self.thread == Some(thread.key);
+                            let tab = ui
+                                .scope(|ui| {
+                                    ui.set_max_width(title_width.max(80.0));
+                                    ui.add(Button::selectable(selected, &thread.title).truncate())
+                                        .on_hover_text(format!(
+                                            "{} · {}",
+                                            thread.profile, thread.title
+                                        ))
+                                })
+                                .inner;
+                            if start && selected {
+                                tab.scroll_to_me(Some(Align::Max));
+                            }
+                            if tab.clicked() {
                                 self.thread = Some(thread.key);
                                 self.agent.clone_from(&thread.profile);
                                 self.history_open = false;
@@ -129,24 +153,35 @@ impl Ide {
         }
         ui.separator();
         if self.history_open {
-            self.history_panel(ui);
+            self.history_panel(ui, false);
             return;
         }
-        let Some(key) = self.thread else {
-            self.assistant_empty(ui);
-            return;
+        let key = self.thread;
+        let index = key.and_then(|key| self.thread_index(key));
+        let mut action = if index.is_some() || self.assistant_setup(ui) {
+            self.composer(ui, index)
+        } else {
+            None
         };
-        let Some(index) = self.thread_index(key) else {
-            return;
-        };
+        if let Some(index) = index {
+            let root = self
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.root.as_path());
+            conversation_panel(ui, &mut self.conversations[index], root, &mut action);
+        } else {
+            self.history_panel(ui, true);
+        }
+
+        if let Some(action) = action {
+            self.apply_assistant_action(key, action);
+        }
+    }
+
+    fn composer(&mut self, ui: &mut Ui, index: Option<usize>) -> Option<Action> {
         let trusted = self.trusted();
-        let mut action = None;
-        let workspace = self
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.root.clone());
+        let workspace = self.workspace.as_ref().map(|workspace| &workspace.root);
         let files = self.files.as_deref().unwrap_or_default();
-        let thread = &mut self.conversations[index];
         let focus = std::mem::take(&mut self.focus_prompt);
         let editor_active = self.selected.is_some();
         let selection = self
@@ -154,6 +189,26 @@ impl Ide {
             .and_then(|index| self.docs.get(index))
             .and_then(|doc| doc.selection.as_ref())
             .is_some_and(|range| !range.is_empty());
+        let key = self.thread;
+        let thread = index.map(|index| &mut self.conversations[index]);
+        let ready = thread.as_ref().is_none_or(|thread| thread.ready);
+        let online = thread.as_ref().is_none_or(|thread| thread.online);
+        let busy = thread.as_ref().is_some_and(|thread| thread.busy);
+        let queued = thread.as_ref().is_some_and(|thread| thread.send_when_ready);
+        let auth_required = thread.as_ref().is_some_and(|thread| thread.auth_required);
+        let image = thread
+            .as_ref()
+            .and_then(|thread| thread.capabilities.as_ref())
+            .is_some_and(|caps| caps.image);
+        let (draft, settings, slash) = match thread {
+            Some(thread) => (
+                &mut thread.draft,
+                thread.settings.as_slice(),
+                thread.slash.as_slice(),
+            ),
+            None => (&mut self.new_draft, [].as_slice(), [].as_slice()),
+        };
+        let mut action = None;
         let mut needs_files = false;
 
         Panel::bottom(("prompt-area", key))
@@ -165,16 +220,16 @@ impl Ide {
                     .inner_margin(Margin::symmetric(0, 6)),
             )
             .show(ui, |ui| {
-                if !thread.attachments.is_empty() {
+                if !draft.attachments.is_empty() {
                     let mut remove = None;
                     ui.horizontal_wrapped(|ui| {
-                        for (index, attachment) in thread.attachments.iter().enumerate() {
+                        for (index, attachment) in draft.attachments.iter().enumerate() {
                             let label = match attachment {
                                 Attachment::Text { label, .. }
                                 | Attachment::Image { label, .. } => label,
                             };
                             if ui
-                                .small_button(format!("{label} ×"))
+                                .add_enabled(!queued, Button::new(format!("{label} ×")).small())
                                 .on_hover_text("Remove attachment")
                                 .clicked()
                             {
@@ -183,21 +238,22 @@ impl Ide {
                         }
                     });
                     if let Some(index) = remove {
-                        thread.attachments.remove(index);
+                        draft.attachments.remove(index);
                     }
                 }
-                let response = ui.add(
-                    TextEdit::multiline(&mut thread.prompt)
+                let response = ui.add_enabled(
+                    !queued,
+                    TextEdit::multiline(&mut draft.prompt)
                         .desired_width(f32::INFINITY)
                         .desired_rows(3)
                         .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                         .char_limit(48 * 1024)
                         .hint_text("Ask the agent…  @file or /command"),
                 );
-                if focus {
+                if focus && !queued {
                     response.request_focus();
                 }
-                let send_enabled = thread.ready && !thread.busy && !thread.prompt.trim().is_empty();
+                let send_enabled = ready && !busy && !queued && !draft.prompt.trim().is_empty();
                 if response.has_focus() && ui.input_mut(|input| {
                     let count = input.events.len();
                     input.events.retain(|event| !matches!(event,
@@ -208,7 +264,7 @@ impl Ide {
                 }) && send_enabled {
                     action = Some(Action::Send);
                 }
-                if let Some(query) = thread
+                if !queued && let Some(query) = draft
                     .prompt
                     .split_whitespace()
                     .last()
@@ -227,7 +283,7 @@ impl Ide {
                                 .take(5)
                             {
                                 if ui
-                                    .add_enabled(thread.ready, Button::new(relative.as_ref()))
+                                    .add_enabled(ready, Button::new(relative.as_ref()))
                                     .clicked()
                                 {
                                     action = Some(Action::Mention(path.clone()));
@@ -235,15 +291,13 @@ impl Ide {
                             }
                         });
                     }
-                } else if thread.prompt.starts_with('/')
-                    && !thread.prompt.contains(char::is_whitespace)
+                } else if !queued && draft.prompt.starts_with('/')
+                    && !draft.prompt.contains(char::is_whitespace)
                 {
                     ui.horizontal_wrapped(|ui| {
-                        for (name, description) in thread
-                            .slash
-                            .iter()
+                        for (name, description) in slash.iter()
                             .filter(|(name, _)| {
-                                name.starts_with(thread.prompt.trim_start_matches('/'))
+                                name.starts_with(draft.prompt.trim_start_matches('/'))
                             })
                             .take(5)
                         {
@@ -252,7 +306,7 @@ impl Ide {
                                 .on_hover_text(description)
                                 .clicked()
                             {
-                                thread.prompt = format!("/{name} ");
+                                draft.prompt = format!("/{name} ");
                                 response.request_focus();
                                 break;
                             }
@@ -261,11 +315,16 @@ impl Ide {
                 }
                 let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
                 ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
-                    if thread.busy {
+                    if queued {
+                        if ui.button("Cancel send").clicked() {
+                            action = Some(Action::CancelSend);
+                        }
+                        ui.weak(if auth_required { "Waiting for sign-in…" } else { "Connecting…" });
+                    } else if busy {
                         if ui.button("Stop").clicked() {
                             action = Some(Action::Stop);
                         }
-                    } else if !thread.online {
+                    } else if !online {
                         if primary(ui, if trusted { "Connect" } else { "Trust workspace" }).clicked() {
                             action = Some(Action::Connect);
                         }
@@ -276,21 +335,21 @@ impl Ide {
                         action = Some(Action::Send);
                     }
 
-                    if thread.ready {
+                    if ready && let Some(key) = key {
                         let is_model_setting = |setting: &Setting| {
                             matches!(setting.category.as_str(), "model" | "thought_level")
                         };
-                        for setting in thread.settings.iter().rev()
+                        for setting in settings.iter().rev()
                             .filter(|setting| is_model_setting(setting))
-                            .chain(thread.settings.iter().rev().filter(|setting| !is_model_setting(setting)))
+                            .chain(settings.iter().rev().filter(|setting| !is_model_setting(setting)))
                         {
-                            if let Some(setting_action) = setting_picker(ui, key, setting, !thread.busy) {
+                            if let Some(setting_action) = setting_picker(ui, key, setting, !busy) {
                                 action = Some(setting_action);
                             }
                         }
                     }
 
-                    ui.menu_button("+", |ui| {
+                    ui.add_enabled_ui(!queued, |ui| { ui.menu_button("+", |ui| {
                         if ui.add_enabled(editor_active, Button::new("Active file")).clicked() {
                             action = Some(Action::Attach(false));
                             ui.close();
@@ -299,212 +358,81 @@ impl Ide {
                             action = Some(Action::Attach(true));
                             ui.close();
                         }
-                        let image = thread.capabilities.as_ref().is_some_and(|caps| caps.image);
-                        if ui.add_enabled(image, Button::new("Image…")).clicked() {
+                        if ui.add_enabled(image, Button::new("Image…"))
+                            .on_disabled_hover_text("Available once an image-capable agent is connected")
+                            .clicked()
+                        {
                             action = Some(Action::Image);
                             ui.close();
                         }
-                    }).response.on_hover_text("Add attachment");
+                    }).response.on_hover_text("Add attachment"); });
                 });
             });
-        if let Some(error) = &thread.error {
-            let color = if thread.auth_required {
-                ui.visuals().warn_fg_color
-            } else {
-                ui.visuals().error_fg_color
-            };
-            ui.colored_label(color, error);
-        }
-        if !thread.native_codex
-            && thread.online
-            && !thread.signing_in
-            && (thread.auth_required || !thread.ready)
-        {
-            ui.horizontal_wrapped(|ui| {
-                for method in &thread.auth {
-                    if ui
-                        .button(&method.label)
-                        .on_hover_text(&method.description)
-                        .clicked()
-                    {
-                        action = Some(match &method.terminal {
-                            Some(method) => Action::TerminalAuth(method.clone()),
-                            None => Action::Auth(method.id.clone()),
-                        });
-                    }
-                }
-            });
-        }
-        if thread.signing_in {
-            ui.horizontal(|ui| {
-                ui.label("Waiting for sign-in…");
-                if ui.button("Cancel sign-in").clicked() {
-                    action = Some(Action::CancelSignIn);
-                }
-            });
-        }
-
-        ScrollArea::vertical().id_salt(("transcript", key)).auto_shrink([false, false])
-            .stick_to_bottom(true).show(ui, |ui| {
-                if thread.transcript.messages.len() > thread.history_visible && ui.button("Show earlier messages").clicked() {
-                    thread.history_visible += 20;
-                }
-                let first = thread.transcript.messages.len().saturating_sub(thread.history_visible);
-                for (id, message) in thread.transcript.messages.iter().enumerate().skip(first) {
-                    ui.push_id(("message", id), |ui| {
-                        let fill = if message.role == Role::User { ui.visuals().faint_bg_color }
-                            else { ui.visuals().panel_fill };
-                        Frame::NONE.fill(fill).corner_radius(5).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(message.role.label()).color(accent(ui)).strong());
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if button(ui, "Copy", "Copy message text").clicked() { ui.ctx().copy_text(message.text.clone()); }
-                                });
-                            });
-                            if message.role == Role::Thought {
-                                egui::CollapsingHeader::new("Show reasoning").show(ui, |ui|
-                                    render_message(ui, &message.text, &mut action));
-                            } else { render_message(ui, &message.text, &mut action); }
-                        });
-                    });
-                }
-                if let Some(plan) = thread.transcript.plan.as_array().filter(|items| !items.is_empty()) {
-                    egui::CollapsingHeader::new("Plan").default_open(true).show(ui, |ui| {
-                        for task in plan {
-                            let status = task["status"].as_str().unwrap_or("pending");
-                            let marker = match status { "completed" => "Done", "in_progress" => "In progress", _ => "Pending" };
-                            ui.label(format!("{marker} · {}", task["content"].as_str().unwrap_or_default())).on_hover_text(status);
-                        }
-                    });
-                }
-                for (id, fields) in &thread.transcript.tools {
-                    let title = fields["title"].as_str().unwrap_or("Tool call");
-                    let state = fields["status"].as_str().unwrap_or("pending").replace('_', " ");
-                    egui::CollapsingHeader::new(format!("{title} · {state}")).id_salt((key, id)).show(ui, |ui| {
-                        if let Some(locations) = fields["locations"].as_array() {
-                            for location in locations.iter().take(32) {
-                                if let Some(path) = location["path"].as_str() {
-                                    let link = location["line"].as_u64().map_or_else(|| path.to_owned(),
-                                        |line| format!("{path}#L{}", line.max(1)));
-                                    if ui.link(&link).clicked() { action = Some(Action::Link(link)); }
-                                }
-                            }
-                        }
-                        if let Some(content) = fields["content"].as_array() {
-                            for block in content.iter().take(24) {
-                                match block["type"].as_str().unwrap_or_default() {
-                                    "content" => {
-                                        if let Some(text) = block["content"]["text"].as_str() {
-                                            render_message(ui, text, &mut action);
-                                        }
-                                    }
-                                    "diff" => {
-                                        let path = block["path"].as_str().unwrap_or_default();
-                                        if ui.link(path).clicked() { action = Some(Action::Link(path.into())); }
-                                        egui::CollapsingHeader::new("Agent-reported diff").show(ui, |ui| {
-                                            let diff = git::text_diff(block["oldText"].as_str().unwrap_or_default(),
-                                                block["newText"].as_str().unwrap_or_default());
-                                            ScrollArea::both().max_height(210.0).show_rows(ui, 19.0, diff.len(), |ui, rows| {
-                                                for (tag, line) in &diff[rows] {
-                                                    ui.label(RichText::new(line).monospace().color(super::workbench::diff_color(ui, *tag)));
-                                                }
-                                            });
-                                        });
-                                    }
-                                    "terminal" => {
-                                        if let Some(id) = block["terminalId"].as_str()
-                                            && let Some((output, exit)) = thread.terminals.get(id) {
-                                            if let Some(exit) = exit { ui.weak(exit); }
-                                            console_output(ui, output);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        if !fields["rawOutput"].is_null() {
-                            let detail = fields["rawOutput"].as_str().map_or_else(|| fields["rawOutput"].to_string(), str::to_owned);
-                            console_output(ui, &detail);
-                        }
-                    });
-                }
-                if !thread.terminals.is_empty() {
-                    egui::CollapsingHeader::new("Client terminal output").show(ui, |ui| {
-                        for (id, (output, exit)) in &thread.terminals {
-                            egui::CollapsingHeader::new(format!("{id} · {}", exit.as_deref().unwrap_or("Output"))).show(ui, |ui| {
-                                console_output(ui, output);
-                            });
-                        }
-                    });
-                }
-                if !thread.changes.is_empty() || !thread.transcript.messages.is_empty() {
-                    ui.separator();
-                    if !thread.changes.is_empty() {
-                        heading(ui, "Changes made through Oxide");
-                        for edit in &thread.changes {
-                            if ui.link(editor::label(&edit.path)).clicked() { action = Some(Action::Review(edit.clone())); }
-                        }
-                    }
-                    if ui.link("Review workspace diff").on_hover_text("Includes edits made directly by the agent and other workspace changes").clicked() {
-                        action = Some(Action::Git);
-                    }
-                }
-            });
-
         if needs_files {
             self.refresh_files();
         }
-        if let Some(action) = action {
-            match action {
-                Action::Send => {
-                    let result = self.submit(key);
-                    self.report(result);
+        action
+    }
+
+    fn apply_assistant_action(&mut self, key: Option<u64>, action: Action) {
+        match (key, action) {
+            (_, Action::Send) => {
+                let result = match key {
+                    Some(key) => self.submit(key),
+                    None => self.send_new_conversation(),
+                };
+                if result.is_ok() {
+                    self.focus_prompt = true;
                 }
-                Action::Stop => self.send_agent(key, Command::Stop),
-                Action::Connect => {
-                    let result = self.connect(key);
-                    self.report(result);
-                }
-                Action::CancelSignIn => self.manager.close(key),
-                Action::Auth(id) => self.authenticate_agent(key, id),
-                Action::TerminalAuth(method) => self.show_dialog(Dialog::Auth { key, method }),
-                Action::Setting(id, value) => self.send_agent(key, Command::Setting { id, value }),
-                Action::Attach(selection) => {
-                    let result = self.attach_editor(key, selection);
-                    self.report(result);
-                }
-                Action::Image => self.choose_image(key),
-                Action::Mention(path) => {
-                    let result = self.attach_file(key, &path);
-                    if result.is_ok()
-                        && let Some(index) = self.thread_index(key)
+                self.report(result);
+            }
+            (_, Action::Attach(selection)) => {
+                let result = self.attach_editor(key, selection);
+                self.report(result);
+            }
+            (_, Action::Mention(path)) => {
+                let result = self.attach_file(key, &path);
+                if result.is_ok() {
+                    let relative = self
+                        .workspace
+                        .as_ref()
+                        .and_then(|workspace| path.strip_prefix(&workspace.root).ok())
+                        .unwrap_or(&path);
+                    let mention = format!("@{} ", relative.display());
+                    if let Ok(draft) = self.draft_mut(key)
+                        && let Some(position) = draft.prompt.rfind('@')
                     {
-                        let thread = &mut self.conversations[index];
-                        if let Some(position) = thread.prompt.rfind('@') {
-                            let rel = workspace
-                                .as_ref()
-                                .and_then(|root| path.strip_prefix(root).ok())
-                                .unwrap_or(&path);
-                            thread
-                                .prompt
-                                .replace_range(position.., &format!("@{} ", rel.display()));
-                        }
-                        self.focus_prompt = true;
+                        draft.prompt.replace_range(position.., &mention);
                     }
-                    self.report(result);
+                    self.focus_prompt = true;
                 }
-                Action::Link(link) => self.open_agent_link(link),
-                Action::Review(edit) => self.show_dialog(Dialog::Diff {
-                    title: format!("Agent edit · {}", editor::label(&edit.path)),
-                    lines: git::text_diff(edit.before.as_deref().unwrap_or_default(), &edit.after),
-                    reverse: Some((key, edit)),
-                }),
-                Action::Git => {
-                    self.prefs.explorer = true;
-                    self.sidebar = crate::app::Sidebar::Git;
-                    self.schedule_save();
+                self.report(result);
+            }
+            (_, Action::Link(link)) => self.open_agent_link(link),
+            (Some(key), Action::CancelSend) => {
+                if let Some(index) = self.thread_index(key) {
+                    self.conversations[index].send_when_ready = false;
+                    self.focus_prompt = true;
                 }
             }
+            (Some(key), Action::Stop) => self.send_agent(key, Command::Stop),
+            (Some(key), Action::Connect) => {
+                let result = self.connect(key);
+                self.report(result);
+            }
+            (Some(key), Action::CancelSignIn) => self.manager.close(key),
+            (Some(key), Action::Auth(id)) => self.authenticate_agent(key, id),
+            (Some(key), Action::TerminalAuth(method)) => {
+                self.show_dialog(Dialog::Auth { key, method })
+            }
+            (Some(key), Action::Setting(id, value)) => {
+                self.send_agent(key, Command::Setting { id, value })
+            }
+            (Some(key), Action::Image) => self.choose_image(key),
+            (Some(key), Action::ReviewChanges { turn, file }) => {
+                self.show_dialog(Dialog::TurnDiff { key, turn, file })
+            }
+            (None, _) => {}
         }
     }
 
@@ -555,65 +483,80 @@ impl Ide {
         }
     }
 
-    fn assistant_empty(&mut self, ui: &mut Ui) {
-        ui.add_space(15.0);
-        ui.label(RichText::new("Start a conversation").strong().size(19.0));
-        if let Some(workspace) = &self.workspace {
-            let trusted = self.trusted();
-            let mut docs = None;
-            if let Some(profile) = self
-                .config
-                .agents
-                .iter()
-                .find(|profile| profile.id == self.agent)
-                && crate::agents::install::resolve(
-                    &self.config,
-                    &self.locations,
-                    &profile.id,
-                    &workspace.root,
-                    None,
-                )
-                .is_err()
-            {
-                if crate::agents::install::for_profile(&self.config, &profile.id).is_some() {
-                    ui.label("Install this agent to start a conversation.");
-                    if primary(ui, "Install agent…").clicked() {
-                        self.show_dialog(Dialog::InstallAgent(self.agent.clone()));
-                    }
-                    return;
+    fn assistant_setup(&mut self, ui: &mut Ui) -> bool {
+        let Some(workspace) = &self.workspace else {
+            ui.weak("Open a workspace to use the Assistant.");
+            if ui.button("Open Folder…").clicked() {
+                self.choose_folder();
+            }
+            return false;
+        };
+        if let Some(profile) = self
+            .config
+            .agents
+            .iter()
+            .find(|profile| profile.id == self.agent)
+            && crate::agents::install::resolve(
+                &self.config,
+                &self.locations,
+                &profile.id,
+                &workspace.root,
+                None,
+            )
+            .is_err()
+        {
+            if crate::agents::install::for_profile(&self.config, &profile.id).is_some() {
+                ui.label("Install this agent to use it in Oxide.");
+                if primary(ui, "Install agent…").clicked() {
+                    self.show_dialog(Dialog::InstallAgent(self.agent.clone()));
                 }
+            } else {
                 ui.label("Install the agent and make its executable available on PATH.");
-                if ui.link("Installation and sign-in").clicked() {
-                    docs.clone_from(&profile.documentation);
+                if let Some(doc) = &profile.documentation
+                    && ui.link("Installation and sign-in").clicked()
+                {
+                    self.open_agent_link(doc.clone());
                 }
             }
-            if let Some(docs) = docs {
-                self.open_agent_link(docs);
-            }
-            ui.add_space(9.0);
-            if trusted {
-                if primary(ui, "New conversation").clicked() {
-                    let result = self.new_conversation(None);
-                    self.report(result);
-                }
-            } else if primary(ui, "Review workspace trust").clicked() {
+            return false;
+        }
+        if !self.trusted() {
+            if primary(ui, "Review workspace trust").clicked() {
                 self.show_dialog(Dialog::Trust);
             }
-        } else {
-            ui.weak("Choose an agent and open a workspace to start.");
-            if primary(ui, "Choose an agent").clicked() {
-                self.show_dialog(Dialog::Agents);
-            }
+            return false;
         }
+        true
     }
 
-    fn history_panel(&mut self, ui: &mut Ui) {
-        heading(ui, "Conversation history");
+    fn history_panel(&mut self, ui: &mut Ui, recent: bool) {
+        let root = self.workspace.as_ref().map(|workspace| &workspace.root);
+        let histories: Vec<_> = self
+            .history
+            .iter()
+            .filter(|entry| root == Some(&entry.workspace) && entry.agent == self.agent)
+            .filter(|entry| {
+                !recent || !entry.messages.is_empty() || entry.title != NEW_CONVERSATION
+            })
+            .take(if recent { 5 } else { usize::MAX })
+            .collect();
+        if recent && histories.is_empty() {
+            return;
+        }
+        heading(
+            ui,
+            if recent {
+                "Recent conversations"
+            } else {
+                "Conversation history"
+            },
+        );
         let mut open: Option<HistoryItem> = None;
         let mut delete = None;
         let mut list = None;
         let connected = self.conversations.iter().rev().find(|thread| {
-            thread.profile == self.agent
+            !recent
+                && thread.profile == self.agent
                 && thread.online
                 && !thread.busy
                 && thread.capabilities.as_ref().is_some_and(|caps| caps.list)
@@ -629,34 +572,33 @@ impl Ide {
         {
             list = Some((thread.key, thread.history_cursor.clone()));
         }
-        let root = self.workspace.as_ref().map(|workspace| &workspace.root);
-        let histories: Vec<_> = self
-            .history
-            .iter()
-            .filter(|entry| root == Some(&entry.workspace) && entry.agent == self.agent)
-            .collect();
         if histories.is_empty() {
             ui.weak("No saved conversations for this agent and workspace.");
         }
-        ScrollArea::vertical().id_salt("history-list").show_rows(
-            ui,
-            37.0,
-            histories.len(),
-            |ui, rows| {
-                for entry in &histories[rows] {
-                    ui.horizontal(|ui| {
-                        if ui.add(Button::new(&entry.title).truncate()).clicked() {
-                            open = Some((*entry).clone());
-                        }
-                        if let Some(connected) = connected
-                            && connected
-                                .capabilities
-                                .as_ref()
-                                .is_some_and(|caps| caps.delete)
-                            && !self.conversations.iter().any(|thread| {
-                                thread.session.as_ref() == Some(&entry.id)
-                                    && thread.profile == entry.agent
+        ScrollArea::vertical()
+            .id_salt(("history-list", recent))
+            .show(ui, |ui| {
+                for entry in histories {
+                    let deletable = connected.filter(|thread| {
+                        thread.capabilities.as_ref().is_some_and(|caps| caps.delete)
+                            && !self.conversations.iter().any(|open| {
+                                open.session.as_ref() == Some(&entry.id)
+                                    && open.profile == entry.agent
                             })
+                    });
+                    ui.horizontal(|ui| {
+                        let width =
+                            ui.available_width() - if deletable.is_some() { 32.0 } else { 0.0 };
+                        let title = ui
+                            .scope(|ui| {
+                                ui.set_max_width(width.max(80.0));
+                                ui.add(Button::new(&entry.title).wrap())
+                            })
+                            .inner;
+                        if title.clicked() {
+                            open = Some(entry.clone());
+                        }
+                        if let Some(connected) = deletable
                             && button(ui, "×", "Delete session from agent history").clicked()
                         {
                             delete = Some((connected.key, entry.id.clone()));
@@ -666,8 +608,7 @@ impl Ide {
                         ui.weak("Cached transcript");
                     }
                 }
-            },
-        );
+            });
         if let Some((key, cursor)) = list {
             self.send_agent(key, Command::History(cursor));
         }
@@ -691,6 +632,581 @@ impl Ide {
         } else {
             self.fail("Unsupported link");
         }
+    }
+}
+
+fn conversation_panel(
+    ui: &mut Ui,
+    thread: &mut Conversation,
+    workspace: Option<&Path>,
+    action: &mut Option<Action>,
+) {
+    let key = thread.key;
+    if let Some(error) = &thread.error {
+        let color = if thread.auth_required {
+            ui.visuals().warn_fg_color
+        } else {
+            ui.visuals().error_fg_color
+        };
+        ui.colored_label(color, error);
+    }
+    if !thread.native_codex
+        && thread.online
+        && !thread.signing_in
+        && (thread.auth_required || !thread.ready)
+    {
+        ui.horizontal_wrapped(|ui| {
+            for method in &thread.auth {
+                if ui
+                    .button(&method.label)
+                    .on_hover_text(&method.description)
+                    .clicked()
+                {
+                    *action = Some(match &method.terminal {
+                        Some(method) => Action::TerminalAuth(method.clone()),
+                        None => Action::Auth(method.id.clone()),
+                    });
+                }
+            }
+        });
+    }
+    if thread.signing_in {
+        ui.horizontal(|ui| {
+            ui.label("Waiting for sign-in…");
+            if ui.button("Cancel sign-in").clicked() {
+                *action = Some(Action::CancelSignIn);
+            }
+        });
+    }
+
+    ScrollArea::vertical()
+        .id_salt(("transcript", key))
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            render_transcript(ui, thread, workspace, action);
+            if !thread.terminals.is_empty() {
+                egui::CollapsingHeader::new("Client terminal output").show(ui, |ui| {
+                    for (id, (output, exit)) in &thread.terminals {
+                        egui::CollapsingHeader::new(format!(
+                            "{id} · {}",
+                            exit.as_deref().unwrap_or("Output")
+                        ))
+                        .show(ui, |ui| {
+                            console_output(ui, output);
+                        });
+                    }
+                });
+            }
+        });
+}
+
+fn render_transcript(
+    ui: &mut Ui,
+    thread: &mut Conversation,
+    workspace: Option<&Path>,
+    action: &mut Option<Action>,
+) {
+    let transcript = &thread.transcript;
+    let messages = &transcript.messages;
+    let mut start = messages.len().saturating_sub(thread.history_visible);
+    while start > 0 && messages[start - 1].turn == messages[start].turn {
+        start -= 1;
+    }
+    if start > 0 && ui.button("Show earlier messages").clicked() {
+        thread.history_visible += 20;
+        ui.ctx().request_repaint();
+    }
+    while start < messages.len() {
+        let turn = messages[start].turn;
+        let end = start
+            + messages
+                .range(start..)
+                .take_while(|item| item.turn == turn)
+                .count();
+        render_turn(ui, thread, start..end, turn, workspace, action);
+        start = end;
+    }
+    if messages
+        .back()
+        .is_none_or(|item| item.turn != transcript.turn)
+        && (transcript.active
+            || transcript.changes.contains_key(&transcript.turn)
+            || transcript
+                .tools
+                .iter()
+                .any(|tool| tool.turn == transcript.turn))
+    {
+        render_turn(ui, thread, start..start, transcript.turn, workspace, action);
+    }
+}
+
+fn render_turn(
+    ui: &mut Ui,
+    thread: &Conversation,
+    range: Range<usize>,
+    turn: u64,
+    workspace: Option<&Path>,
+    action: &mut Option<Action>,
+) {
+    let transcript = &thread.transcript;
+    let messages = transcript.messages.range(range);
+    let has_final = messages
+        .clone()
+        .any(|item| item.phase == MessagePhase::FinalAnswer && item.is_reply());
+    let working = transcript.active && turn == transcript.turn && !has_final;
+    let has_activity = messages.clone().any(Message::is_activity)
+        || transcript.tools.iter().any(|tool| tool.turn == turn)
+        || (turn == transcript.turn
+            && transcript
+                .plan
+                .as_array()
+                .is_some_and(|plan| !plan.is_empty()));
+
+    ui.push_id(turn, |ui| {
+        for (index, message) in messages
+            .clone()
+            .enumerate()
+            .filter(|(_, item)| item.role == Role::User)
+        {
+            ui.push_id(("prompt", index), |ui| user_bubble(ui, message, action));
+        }
+
+        if working {
+            ui.weak("Thinking…");
+            if has_activity {
+                render_activity(ui, thread, turn, messages.clone(), action);
+            }
+            ui.add_space(6.0);
+        }
+
+        let replies = messages
+            .clone()
+            .enumerate()
+            .filter(|(_, message)| message.is_reply());
+        let last_reply = replies.clone().next_back().map(|(index, _)| index);
+        for (index, message) in replies {
+            ui.push_id(("reply", index), |ui| {
+                let top = ui.next_widget_position();
+                render_message(ui, &message.text, action);
+                let hover_area = egui::Rect::from_min_max(
+                    top,
+                    egui::pos2(
+                        ui.max_rect().right(),
+                        ui.next_widget_position().y + MESSAGE_ACTION_HEIGHT,
+                    ),
+                );
+                let final_reply = message.phase == MessagePhase::FinalAnswer
+                    || (!has_final && Some(index) == last_reply);
+                let has_reasoning = !working && has_activity && final_reply;
+                let popup_id = ui.make_persistent_id("reasoning");
+                let hovered = ui.rect_contains_pointer(hover_area);
+                let popup_open = has_reasoning && egui::Popup::is_id_open(ui.ctx(), popup_id);
+                message_actions(
+                    ui,
+                    Layout::left_to_right(Align::Center),
+                    hovered || popup_open,
+                    |ui| {
+                        if !hovered {
+                            // Keep the popup anchored while the pointer is outside the message.
+                            ui.set_invisible();
+                        }
+                        if message_button(ui, MessageIcon::Copy).clicked() {
+                            ui.ctx().copy_text(message.text.clone());
+                        }
+                        if has_reasoning {
+                            let response = message_button(ui, MessageIcon::Reasoning);
+                            activity_popup(
+                                &response,
+                                popup_id,
+                                thread,
+                                turn,
+                                messages.clone(),
+                                action,
+                            );
+                        }
+                    },
+                );
+            });
+            ui.add_space(8.0);
+        }
+
+        if !working && has_activity && last_reply.is_none() {
+            let response = message_button(ui, MessageIcon::Reasoning);
+            let popup_id = egui::Popup::default_response_id(&response);
+            activity_popup(&response, popup_id, thread, turn, messages, action);
+            ui.add_space(8.0);
+        }
+
+        if (turn != transcript.turn || !transcript.active)
+            && let Some(changes) = transcript
+                .changes
+                .get(&turn)
+                .filter(|changes| !changes.files.is_empty())
+        {
+            changes_card(ui, changes, turn, workspace, action);
+        }
+    });
+}
+
+fn changes_card(
+    ui: &mut Ui,
+    changes: &TurnChanges,
+    turn: u64,
+    workspace: Option<&Path>,
+    action: &mut Option<Action>,
+) {
+    const PREVIEW: usize = 3;
+    let count = changes.files.len();
+    let (added, removed) = changes.files.iter().fold((0, 0), |(added, removed), file| {
+        (added + file.added, removed + file.removed)
+    });
+    let edge = ui.visuals().widgets.noninteractive.bg_stroke;
+    Frame::NONE
+        .fill(ui.visuals().window_fill)
+        .stroke(edge)
+        .corner_radius(7)
+        .inner_margin(Margin::symmetric(9, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.strong(if count == 1 {
+                        "1 changed file".into()
+                    } else {
+                        format!("{count} changed files")
+                    });
+                    diff_counts(ui, added, removed);
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("View changes").clicked() {
+                        *action = Some(Action::ReviewChanges { turn, file: 0 });
+                    }
+                });
+            });
+            ui.separator();
+            let id = ui.make_persistent_id("all-changed-files");
+            let expanded = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
+            for (index, file) in changes
+                .files
+                .iter()
+                .take(if expanded { count } else { PREVIEW })
+                .enumerate()
+            {
+                let path = file.path_in(workspace).display().to_string();
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        diff_counts(ui, file.added, file.removed);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            if ui
+                                .add(Button::new(&path).frame(false).truncate())
+                                .on_hover_text(&path)
+                                .clicked()
+                            {
+                                *action = Some(Action::ReviewChanges { turn, file: index });
+                            }
+                        });
+                    });
+                });
+            }
+            if count > PREVIEW {
+                let label = if expanded {
+                    "Show fewer files".into()
+                } else if count == PREVIEW + 1 {
+                    "Show 1 more file".into()
+                } else {
+                    format!("Show {} more files", count - PREVIEW)
+                };
+                if ui.small_button(label).clicked() {
+                    ui.data_mut(|data| data.insert_temp(id, !expanded));
+                }
+            }
+        });
+    ui.add_space(8.0);
+}
+
+pub(super) fn diff_counts(ui: &mut Ui, added: usize, removed: usize) {
+    use similar::ChangeTag;
+
+    ui.horizontal(|ui| {
+        let mut counts = [
+            (format!("+{added}"), ChangeTag::Insert),
+            (format!("−{removed}"), ChangeTag::Delete),
+        ];
+        if ui.layout().prefer_right_to_left() {
+            counts.reverse();
+        }
+        for (label, tag) in counts {
+            ui.label(
+                RichText::new(label)
+                    .size(11.0)
+                    .color(super::workbench::diff_color(ui, tag)),
+            );
+        }
+    });
+}
+
+fn user_bubble(ui: &mut Ui, message: &Message, action: &mut Option<Action>) {
+    let bubble = ui
+        .with_layout(Layout::right_to_left(Align::Min), |ui| {
+            let width = ui.available_width() * 0.8;
+            ui.allocate_ui_with_layout(egui::vec2(width, 0.0), Layout::top_down(Align::Max), |ui| {
+                Frame::NONE
+                    .fill(ui.visuals().faint_bg_color)
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(11, 8))
+                    .show(ui, |ui| render_message(ui, &message.text, action))
+                    .response
+                    .rect
+            })
+            .inner
+        })
+        .inner;
+    let controls = egui::Rect::from_min_max(
+        egui::pos2(bubble.right() - bubble.width().max(118.0), bubble.top()),
+        egui::pos2(
+            bubble.right(),
+            ui.next_widget_position().y + MESSAGE_ACTION_HEIGHT,
+        ),
+    );
+    let show = ui.rect_contains_pointer(controls);
+    message_actions(ui, Layout::right_to_left(Align::Center), show, |ui| {
+        if message_button(ui, MessageIcon::Copy).clicked() {
+            ui.ctx().copy_text(message.text.clone());
+        }
+        if let Some(sent_at) = message.sent_at {
+            ui.label(RichText::new(format_timestamp(sent_at)).small().weak());
+        }
+    });
+    ui.add_space(4.0);
+}
+
+fn message_actions(ui: &mut Ui, layout: Layout, show: bool, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), MESSAGE_ACTION_HEIGHT),
+        layout,
+        |ui| {
+            ui.set_min_height(MESSAGE_ACTION_HEIGHT);
+            if show {
+                add(ui);
+            }
+        },
+    );
+}
+
+fn message_button(ui: &mut Ui, icon: MessageIcon) -> egui::Response {
+    use egui::{Rect, Stroke, StrokeKind, pos2, vec2};
+
+    let label = match icon {
+        MessageIcon::Copy => "Copy message",
+        MessageIcon::Reasoning => "View reasoning",
+    };
+    let response = ui
+        .add(
+            Button::new("")
+                .min_size(vec2(28.0, MESSAGE_ACTION_HEIGHT))
+                .frame(true),
+        )
+        .on_hover_text(label);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+
+    let center = response.rect.center();
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.25, ui.style().interact(&response).fg_stroke.color);
+    match icon {
+        MessageIcon::Copy => {
+            let front = Rect::from_center_size(center + vec2(1.75, 1.75), vec2(8.0, 10.0));
+            let back = front.translate(vec2(-3.5, -3.5));
+            let outline = [
+                pos2(front.left(), back.bottom()),
+                back.left_bottom(),
+                back.left_top(),
+                back.right_top(),
+                pos2(back.right(), front.top()),
+            ];
+            for segment in outline.windows(2) {
+                painter.line_segment([segment[0], segment[1]], stroke);
+            }
+            painter.rect_stroke(front, 1.0, stroke, StrokeKind::Middle);
+        }
+        MessageIcon::Reasoning => {
+            let note = Rect::from_center_size(center, vec2(12.0, 14.0));
+            painter.rect_stroke(note, 2.0, stroke, StrokeKind::Middle);
+            for (y, right) in [(-3.0, 3.0), (0.0, 3.0), (3.0, 0.5)] {
+                painter.line_segment([center + vec2(-3.0, y), center + vec2(right, y)], stroke);
+            }
+        }
+    }
+    response
+}
+
+fn format_timestamp(timestamp: u64) -> String {
+    let seconds = timestamp % 86_400;
+    let (hour, minute) = (seconds / 3600, seconds / 60 % 60);
+    #[cfg(unix)]
+    let (hour, minute) = {
+        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // localtime_r writes the result to caller-owned storage.
+        match libc::time_t::try_from(timestamp) {
+            Ok(time) => unsafe { libc::localtime_r(&time, local.as_mut_ptr()).as_ref() }
+                .map_or((hour, minute), |time| {
+                    (time.tm_hour as u64, time.tm_min as u64)
+                }),
+            Err(_) => (hour, minute),
+        }
+    };
+    let suffix = if hour < 12 { "AM" } else { "PM" };
+    format!("{}:{minute:02} {suffix}", (hour + 11) % 12 + 1)
+}
+
+fn activity_popup<'a>(
+    button: &egui::Response,
+    popup_id: egui::Id,
+    thread: &Conversation,
+    turn: u64,
+    messages: impl Iterator<Item = &'a Message>,
+    action: &mut Option<Action>,
+) {
+    let width = button.ctx.content_rect().width().min(500.0);
+    egui::Popup::menu(button)
+        .id(popup_id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(width)
+        .show(|ui| {
+            ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                ui.set_max_width(width);
+                render_activity(ui, thread, turn, messages, action);
+            });
+        });
+}
+
+fn render_activity<'a>(
+    ui: &mut Ui,
+    thread: &Conversation,
+    turn: u64,
+    messages: impl Iterator<Item = &'a Message>,
+    action: &mut Option<Action>,
+) {
+    for (index, message) in messages.enumerate().filter(|(_, item)| item.is_activity()) {
+        ui.push_id(("activity", index), |ui| {
+            render_message(ui, &message.text, action)
+        });
+    }
+    if turn == thread.transcript.turn
+        && let Some(plan) = thread
+            .transcript
+            .plan
+            .as_array()
+            .filter(|items| !items.is_empty())
+    {
+        egui::CollapsingHeader::new("Plan")
+            .default_open(true)
+            .show(ui, |ui| {
+                for task in plan {
+                    let status = task["status"].as_str().unwrap_or("pending");
+                    let marker = match status {
+                        "completed" => "Done",
+                        "in_progress" => "In progress",
+                        _ => "Pending",
+                    };
+                    ui.label(format!(
+                        "{marker} · {}",
+                        task["content"].as_str().unwrap_or_default()
+                    ))
+                    .on_hover_text(status);
+                }
+            });
+    }
+    for tool in thread
+        .transcript
+        .tools
+        .iter()
+        .filter(|tool| tool.turn == turn)
+    {
+        let fields = &tool.fields;
+        let title = fields["title"].as_str().unwrap_or("Tool call");
+        let state = fields["status"]
+            .as_str()
+            .unwrap_or("pending")
+            .replace('_', " ");
+        let label = format!("{title} · {state}");
+        egui::CollapsingHeader::new(&label)
+            .id_salt(&tool.id)
+            .wrap_mode(egui::TextWrapMode::Truncate)
+            .show(ui, |ui| {
+                if let Some(query) = fields["query"].as_str().filter(|query| !query.is_empty()) {
+                    ui.label(query);
+                }
+                if let Some(locations) = fields["locations"].as_array() {
+                    for location in locations.iter().take(32) {
+                        if let Some(path) = location["path"].as_str() {
+                            let link = location["line"].as_u64().map_or_else(
+                                || path.to_owned(),
+                                |line| format!("{path}#L{}", line.max(1)),
+                            );
+                            if ui.link(&link).clicked() {
+                                *action = Some(Action::Link(link));
+                            }
+                        }
+                    }
+                }
+                if let Some(content) = fields["content"].as_array() {
+                    for block in content.iter().take(24) {
+                        match block["type"].as_str().unwrap_or_default() {
+                            "content" => {
+                                if let Some(text) = block["content"]["text"].as_str() {
+                                    render_message(ui, text, action);
+                                }
+                            }
+                            "diff" => {
+                                let path = block["path"].as_str().unwrap_or_default();
+                                if ui.link(path).clicked() {
+                                    *action = Some(Action::Link(path.into()));
+                                }
+                                egui::CollapsingHeader::new("Agent-reported diff").show(ui, |ui| {
+                                    let diff = git::text_diff(
+                                        block["oldText"].as_str().unwrap_or_default(),
+                                        block["newText"].as_str().unwrap_or_default(),
+                                    );
+                                    ScrollArea::both().max_height(210.0).show_rows(
+                                        ui,
+                                        19.0,
+                                        diff.len(),
+                                        |ui, rows| {
+                                            for (tag, line) in &diff[rows] {
+                                                ui.label(
+                                                    RichText::new(line).monospace().color(
+                                                        super::workbench::diff_color(ui, *tag),
+                                                    ),
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            "terminal" => {
+                                if let Some(id) = block["terminalId"].as_str()
+                                    && let Some((output, exit)) = thread.terminals.get(id)
+                                {
+                                    if let Some(exit) = exit {
+                                        ui.weak(exit);
+                                    }
+                                    console_output(ui, output);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !fields["rawOutput"].is_null() {
+                    let detail = fields["rawOutput"]
+                        .as_str()
+                        .map_or_else(|| fields["rawOutput"].to_string(), str::to_owned);
+                    console_output(ui, &detail);
+                }
+            })
+            .header_response
+            .on_hover_text(label);
     }
 }
 

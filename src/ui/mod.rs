@@ -5,7 +5,8 @@ mod workbench;
 
 use crate::app::{Dialog, Ide, Sidebar};
 use eframe::egui::{
-    self, Button, Color32, Frame, Key, Margin, Modifiers, Panel, RichText, Ui, Vec2,
+    self, Button, Color32, Frame, Key, Margin, Modifiers, Panel, PointerButton, RichText, Sense,
+    Ui, Vec2, ViewportCommand,
 };
 
 pub fn accent(ui: &Ui) -> Color32 {
@@ -29,9 +30,118 @@ pub fn primary(ui: &mut Ui, text: &str) -> egui::Response {
     ui.add(Button::new(RichText::new(text).strong()).fill(bg))
 }
 
+enum WindowIcon {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn window_button(ui: &mut Ui, icon: WindowIcon) -> bool {
+    use egui::{Rect, Stroke, StrokeKind, pos2, vec2};
+
+    let label = match icon {
+        WindowIcon::Minimize => "Minimize window",
+        WindowIcon::Maximize => "Maximize window",
+        WindowIcon::Restore => "Restore window",
+        WindowIcon::Close => "Close window",
+    };
+    let response = ui
+        .add(Button::new("").min_size(vec2(32.0, 26.0)))
+        .on_hover_text(label);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+
+    let bounds = Rect::from_center_size(response.rect.center(), Vec2::splat(14.0));
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.4, ui.style().interact(&response).fg_stroke.color);
+    match icon {
+        WindowIcon::Minimize => {
+            painter.line_segment([bounds.left_center(), bounds.right_center()], stroke);
+        }
+        WindowIcon::Maximize => {
+            painter.rect_stroke(bounds, 1.0, stroke, StrokeKind::Middle);
+        }
+        WindowIcon::Restore => {
+            let front =
+                Rect::from_min_max(bounds.min + vec2(0.0, 4.0), bounds.max - vec2(4.0, 0.0));
+            let back = Rect::from_min_max(bounds.min + vec2(4.0, 0.0), bounds.max - vec2(0.0, 4.0));
+            let outline = [
+                pos2(back.left(), front.top()),
+                back.left_top(),
+                back.right_top(),
+                back.right_bottom(),
+                pos2(front.right(), back.bottom()),
+            ];
+            for segment in outline.windows(2) {
+                painter.line_segment([segment[0], segment[1]], stroke);
+            }
+            painter.rect_stroke(front, 1.0, stroke, StrokeKind::Middle);
+        }
+        WindowIcon::Close => {
+            painter.line_segment([bounds.left_top(), bounds.right_bottom()], stroke);
+            painter.line_segment([bounds.right_top(), bounds.left_bottom()], stroke);
+        }
+    }
+    response.clicked()
+}
+
+fn resize_window(ui: &Ui) {
+    use egui::{CursorIcon, ResizeDirection, pos2};
+
+    const BORDER: f32 = 6.0;
+    let Some((pointer, pressed)) = ui.input(|input| {
+        input
+            .pointer
+            .hover_pos()
+            .map(|pos| (pos, input.pointer.button_pressed(PointerButton::Primary)))
+    }) else {
+        return;
+    };
+    let rect = ui.ctx().viewport_rect();
+    let x = [
+        rect.left(),
+        rect.left() + BORDER,
+        rect.right() - BORDER,
+        rect.right(),
+    ];
+    let y = [
+        rect.top(),
+        rect.top() + BORDER,
+        rect.bottom() - BORDER,
+        rect.bottom(),
+    ];
+    for (column, row, direction, cursor) in [
+        (0, 0, ResizeDirection::NorthWest, CursorIcon::ResizeNwSe),
+        (1, 0, ResizeDirection::North, CursorIcon::ResizeVertical),
+        (2, 0, ResizeDirection::NorthEast, CursorIcon::ResizeNeSw),
+        (0, 1, ResizeDirection::West, CursorIcon::ResizeHorizontal),
+        (2, 1, ResizeDirection::East, CursorIcon::ResizeHorizontal),
+        (0, 2, ResizeDirection::SouthWest, CursorIcon::ResizeNeSw),
+        (1, 2, ResizeDirection::South, CursorIcon::ResizeVertical),
+        (2, 2, ResizeDirection::SouthEast, CursorIcon::ResizeNwSe),
+    ] {
+        let edge =
+            egui::Rect::from_min_max(pos2(x[column], y[row]), pos2(x[column + 1], y[row + 1]));
+        if edge.contains(pointer) && ui.rect_contains_pointer(edge) {
+            ui.ctx().set_cursor_icon(cursor);
+            if pressed {
+                ui.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+            }
+            break;
+        }
+    }
+}
+
 impl Ide {
     pub fn render(&mut self, ui: &mut Ui) {
         self.shortcuts(ui);
+        let (maximized, fullscreen) = ui.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.maximized == Some(true),
+                viewport.fullscreen == Some(true),
+            )
+        });
         Panel::top("menu")
             .exact_size(39.0)
             .resizable(false)
@@ -40,7 +150,7 @@ impl Ide {
                     .fill(ui.visuals().extreme_bg_color)
                     .inner_margin(Margin::symmetric(10, 4)),
             )
-            .show(ui, |ui| self.menu(ui));
+            .show(ui, |ui| self.menu(ui, maximized));
         Panel::bottom("status")
             .exact_size(25.0)
             .resizable(false)
@@ -103,7 +213,14 @@ impl Ide {
                         .inner_margin(Margin::symmetric(10, 8)),
                 );
             let width = panel
-                .show(ui, |ui| self.assistant_panel(ui))
+                .show(ui, |ui| {
+                    // Keep the splitter at its assigned width even when a chat widget overflows.
+                    let rect = ui.available_rect_before_wrap();
+                    ui.take_available_space();
+                    let mut content = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    content.shrink_clip_rect(rect);
+                    self.assistant_panel(&mut content);
+                })
                 .response
                 .rect
                 .width();
@@ -139,12 +256,16 @@ impl Ide {
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(ui.visuals().extreme_bg_color))
             .show(ui, |ui| self.editor_panel(ui));
+        if !maximized && !fullscreen {
+            resize_window(ui);
+        }
         self.dialogs(ui.ctx());
         self.approvals(ui.ctx());
         self.diagnostics_window(ui.ctx());
     }
 
-    fn menu(&mut self, ui: &mut Ui) {
+    fn menu(&mut self, ui: &mut Ui, maximized: bool) {
+        let toolbar = ui.max_rect();
         egui::MenuBar::new().ui(ui, |ui| {
             ui.label(RichText::new("Oxide").color(accent(ui)).size(19.0).strong());
             ui.separator();
@@ -194,11 +315,7 @@ impl Ide {
                     ui.close();
                 }
                 if ui.button("Quit").clicked() {
-                    if self.has_pending_work() {
-                        self.show_dialog(Dialog::Quit);
-                    } else {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
+                    self.request_quit(ui);
                     ui.close();
                 }
             });
@@ -279,24 +396,46 @@ impl Ide {
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .selectable_label(self.prefs.assistant, "Assistant")
-                    .on_hover_text("Ctrl+Shift+A")
-                    .clicked()
-                {
-                    self.prefs.assistant = !self.prefs.assistant;
-                    self.schedule_save();
+                if window_button(ui, WindowIcon::Close) {
+                    self.request_quit(ui);
                 }
-                if let Some(folder) = &self.workspace
-                    && ui
-                        .add(Button::new(crate::editor::label(&folder.root)).frame(false))
-                        .on_hover_text(folder.root.display().to_string())
-                        .clicked()
-                {
-                    self.choose_folder();
+                let icon = if maximized {
+                    WindowIcon::Restore
+                } else {
+                    WindowIcon::Maximize
+                };
+                if window_button(ui, icon) {
+                    ui.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                }
+                if window_button(ui, WindowIcon::Minimize) {
+                    ui.send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
+
+                let mut drag_area = ui.available_rect_before_wrap();
+                drag_area.min.y = toolbar.top();
+                drag_area.max.y = toolbar.bottom();
+                let title_bar = ui.interact(
+                    drag_area,
+                    ui.scope_id().with("window-drag"),
+                    Sense::click_and_drag(),
+                );
+                if title_bar.double_clicked_by(PointerButton::Primary) {
+                    ui.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                } else if title_bar.drag_started_by(PointerButton::Primary) {
+                    // The window manager takes over and can consume the mouse release.
+                    ui.ctx().stop_dragging();
+                    ui.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
             });
         });
+    }
+
+    fn request_quit(&mut self, ui: &Ui) {
+        if self.has_pending_work() {
+            self.show_dialog(Dialog::Quit);
+        } else {
+            ui.send_viewport_cmd(ViewportCommand::Close);
+        }
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {

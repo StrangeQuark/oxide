@@ -28,6 +28,7 @@ fn main() -> Result<()> {
         renderer: eframe::Renderer::Glow,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Oxide")
+            .with_decorations(false)
             .with_inner_size([1310.0, 822.0])
             .with_min_inner_size([860.0, 540.0]),
         ..Default::default()

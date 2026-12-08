@@ -228,8 +228,6 @@ executable = "$fixture"
 SETTINGS
 start "$state" "$project"
 sleep .55
-click 1210 58
-sleep .4
 for i in $(seq 1 5); do
     press ctrl+shift+a
     sleep .1
@@ -278,8 +276,6 @@ sample agent-profile-switches
 stop
 start "$state" "$project"
 sleep .5
-click 1272 58
-sleep .25
 click 965 116
 for _ in $(seq 1 60); do
     if rg -q 'Replay reply' "$state/conversations.json"; then break; fi

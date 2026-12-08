@@ -2,8 +2,9 @@ use oxide_ide::{
     agents::{
         CodexMode,
         backend::{Command, Launch},
-        events::{Decision, Event, Update},
+        events::{Decision, Event, MessagePhase, Role, Update},
         manager::AgentManager,
+        session::Conversation,
     },
     config::AgentSpec,
     workspace::Workspace,
@@ -162,7 +163,10 @@ async fn login_native_codex_and_stream_a_turn() {
             },
         )
         .unwrap();
-    assert!(matches!(event(&mut manager).await, Event::PromptStarted(_)));
+    let started = event(&mut manager).await;
+    assert!(matches!(started, Event::PromptStarted(_)));
+    let mut conversation = Conversation::new(1, "codex".into(), None);
+    conversation.apply(started);
     let Event::Question(question) = event(&mut manager).await else {
         panic!("Expected approval")
     };
@@ -170,9 +174,37 @@ async fn login_native_codex_and_stream_a_turn() {
         .answer
         .send(Decision::Selected("decline".into()))
         .unwrap();
-    assert!(
-        matches!(event(&mut manager).await, Event::Update(Update::Message(message)) if message.text == "Native response")
+    loop {
+        let next = event(&mut manager).await;
+        let search_completed = matches!(&next, Event::Update(Update::Tool { fields, .. })
+            if fields["title"] == "Web search" && fields["status"] == "completed");
+        conversation.apply(next);
+        if search_completed {
+            break;
+        }
+    }
+    let transcript = &conversation.transcript;
+    assert_eq!(
+        conversation.title,
+        "A Codex conversation title longer than the old cutoff"
     );
+    assert_eq!(transcript.messages.len(), 4);
+    assert!(transcript.messages[0].sent_at.is_some());
+    assert!(transcript.messages[1].is_activity());
+    assert_eq!(transcript.messages[2].role, Role::Thought);
+    assert_eq!(
+        transcript.messages[2].text,
+        "Checking sources\n\nSources verified"
+    );
+    assert_eq!(transcript.messages[3].phase, MessagePhase::FinalAnswer);
+    assert_eq!(transcript.messages[3].text, "Native response");
+    assert_eq!(transcript.tools.len(), 1);
+    assert_eq!(transcript.tools[0].turn, transcript.messages[3].turn);
+    let changed_turn = transcript.turn;
+    let files = &transcript.changes[&changed_turn].files;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, PathBuf::from("note.txt"));
+    assert_eq!((files[0].added, files[0].removed), (1, 1));
     manager.send(1, Command::Stop).unwrap();
     assert!(
         matches!(event(&mut manager).await, Event::PromptFinished(reason) if reason == "interrupted")
@@ -203,7 +235,23 @@ async fn login_native_codex_and_stream_a_turn() {
                 },
             )
             .unwrap();
-        assert!(matches!(event(&mut manager).await, Event::PromptStarted(_)));
+        let started = event(&mut manager).await;
+        assert!(matches!(started, Event::PromptStarted(_)));
+        conversation.apply(started);
+        assert!(
+            !conversation
+                .transcript
+                .changes
+                .contains_key(&conversation.transcript.turn)
+        );
+        assert_eq!(
+            conversation.transcript.changes[&changed_turn].files.len(),
+            1
+        );
+        assert_ne!(
+            conversation.transcript.turn,
+            conversation.transcript.tools[0].turn
+        );
         assert!(
             matches!(event(&mut manager).await, Event::PromptFinished(reason) if reason == "completed")
         );
@@ -224,12 +272,22 @@ async fn login_native_codex_and_stream_a_turn() {
         .send(1, Command::Authenticate("chatgpt".into()))
         .unwrap();
     assert!(matches!(event(&mut manager).await, Event::OpenLogin(_)));
+    assert!(
+        matches!(event(&mut manager).await, Event::Update(Update::Title(title))
+        if title == "A Codex conversation name restored with its original wording")
+    );
     assert!(matches!(event(&mut manager).await, Event::ReplayStarted));
     assert!(
-        matches!(event(&mut manager).await, Event::Update(Update::Message(message)) if message.text == "Saved Codex prompt")
+        matches!(event(&mut manager).await, Event::Update(Update::Message(message))
+            if message.text == "Saved Codex prompt" && message.sent_at == Some(1_765_123_200))
     );
     assert!(
-        matches!(event(&mut manager).await, Event::Update(Update::Message(message)) if message.text == "Saved Codex response")
+        matches!(event(&mut manager).await, Event::Update(Update::Message(message))
+            if message.role == Role::Thought && message.text == "Saved summary")
+    );
+    assert!(
+        matches!(event(&mut manager).await, Event::Update(Update::Message(message))
+            if message.text == "Saved Codex response" && message.phase == MessagePhase::FinalAnswer)
     );
     assert!(matches!(
         event(&mut manager).await,

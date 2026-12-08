@@ -1,43 +1,151 @@
-use super::{backend::Attachment, events::*};
-use crate::workspace::{CHANGE_LIMIT, Edit};
+use super::{backend::Attachment, changes::TurnChanges, events::*};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub const CACHE_BYTES: usize = 192 * 1024;
 const MESSAGE_BYTES: usize = 48 * 1024;
 const MAX_MESSAGES: usize = 180;
+pub const NEW_CONVERSATION: &str = "New conversation";
+
+pub(super) fn conversation_title(text: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Conversation");
+    if let Some((end, _)) = line.char_indices().nth(MAX_CHARS) {
+        let prefix = &line[..end];
+        let end = prefix
+            .rfind(char::is_whitespace)
+            .filter(|&space| space >= end / 2)
+            .unwrap_or(end);
+        format!("{}…", line[..end].trim_end())
+    } else {
+        line.into()
+    }
+}
+
+impl HistoryItem {
+    pub fn repair_legacy_title(&mut self) {
+        const LEGACY_LIMIT: usize = 54;
+        if self.title.chars().count() == LEGACY_LIMIT
+            && let Some(prompt) = self
+                .messages
+                .iter()
+                .find(|message| message.role == Role::User)
+            && let Some(line) = prompt.text.lines().next()
+            && line.chars().nth(LEGACY_LIMIT).is_some()
+            && line.chars().take(LEGACY_LIMIT).eq(self.title.chars())
+        {
+            self.title = conversation_title(line);
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Transcript {
     pub messages: VecDeque<Message>,
-    pub tools: VecDeque<(String, Value)>,
+    pub tools: VecDeque<Tool>,
     pub plan: Value,
+    pub turn: u64,
+    pub active: bool,
+    pub changes: BTreeMap<u64, TurnChanges>,
+}
+
+pub struct Tool {
+    pub id: String,
+    pub turn: u64,
+    pub fields: Value,
 }
 
 impl Transcript {
-    fn push(&mut self, message: Message) {
-        let limit = MESSAGE_BYTES;
-        if message.text.is_empty() {
+    fn from_cache(entry: Option<&HistoryItem>) -> Self {
+        let mut transcript = Self::default();
+        if let Some(entry) = entry {
+            transcript.messages = entry.messages.clone();
+            for message in &mut transcript.messages {
+                if message.turn != 0 {
+                    transcript.turn = message.turn;
+                } else if message.role == Role::User {
+                    transcript.turn += 1;
+                }
+                message.turn = transcript.turn;
+            }
+        }
+        transcript
+    }
+
+    fn begin(&mut self) {
+        self.turn += 1;
+        self.plan = Value::Null;
+    }
+
+    fn push(&mut self, mut message: Message, complete: bool) {
+        if message.text.is_empty() && message.phase == MessagePhase::Unknown {
             return;
         }
-        if let Some(last) = self.messages.back_mut().filter(|last| {
-            last.role == message.role
-                && (last.id == message.id || last.id.is_none() || message.id.is_none())
-        }) {
-            last.text.push_str(&message.text);
-            if last.id.is_none() {
-                last.id = message.id;
-            }
-            trim_tail(&mut last.text, limit);
+
+        let existing = if let Some(id) = &message.id {
+            self.messages
+                .iter_mut()
+                .rev()
+                .take_while(|item| item.turn == self.turn)
+                .find(|item| item.role == message.role && item.id.as_ref() == Some(id))
         } else {
-            let mut message = message;
-            trim_tail(&mut message.text, limit);
+            self.messages.back_mut().filter(|item| {
+                item.turn == self.turn && item.role == message.role && item.id.is_none()
+            })
+        };
+        if let Some(existing) = existing {
+            if complete && !message.text.is_empty() {
+                existing.text = message.text;
+            } else {
+                existing.text.push_str(&message.text);
+            }
+            if message.phase != MessagePhase::Unknown {
+                existing.phase = message.phase;
+            }
+            trim_tail(&mut existing.text, MESSAGE_BYTES);
+        } else {
+            if message.role == Role::User
+                && (self.turn == 0
+                    || self
+                        .messages
+                        .back()
+                        .is_some_and(|item| item.turn == self.turn))
+            {
+                self.begin();
+            }
+            message.turn = self.turn;
+            trim_tail(&mut message.text, MESSAGE_BYTES);
             self.messages.push_back(message);
         }
         self.trim();
+    }
+
+    fn restore_timestamps(&mut self, cached: &Self) {
+        let mut sent = cached
+            .messages
+            .iter()
+            .rev()
+            .filter(|item| item.role == Role::User);
+        for message in self
+            .messages
+            .iter_mut()
+            .rev()
+            .filter(|item| item.role == Role::User)
+        {
+            let mut candidates = sent.clone();
+            if let Some(item) = candidates.find(|item| item.text == message.text) {
+                sent = candidates;
+                message.sent_at = item.sent_at.or(message.sent_at);
+            }
+        }
     }
 
     fn trim(&mut self) {
@@ -50,22 +158,39 @@ impl Transcript {
     }
 
     fn tool(&mut self, id: String, fields: Value) {
-        if let Some((_, current)) = self.tools.iter_mut().find(|(tool, _)| *tool == id) {
-            if let (Some(current), Value::Object(fields)) = (current.as_object_mut(), fields) {
+        if let Some(tool) = self
+            .tools
+            .iter_mut()
+            .find(|tool| tool.turn == self.turn && tool.id == id)
+        {
+            if let (Some(current), Value::Object(fields)) = (tool.fields.as_object_mut(), fields) {
                 current.extend(fields);
             }
         } else {
-            self.tools.push_back((id, fields));
+            self.tools.push_back(Tool {
+                id,
+                turn: self.turn,
+                fields,
+            });
         }
         while self.tools.len() > 32
             || self
                 .tools
                 .iter()
-                .map(|(_, tool)| tool.to_string().len())
+                .map(|tool| tool.fields.to_string().len())
                 .sum::<usize>()
                 > 384 * 1024
         {
             self.tools.pop_front();
+        }
+    }
+
+    fn trim_changes(&mut self) {
+        while self.changes.len() > 16
+            || (self.changes.len() > 1
+                && self.changes.values().map(TurnChanges::bytes).sum::<usize>() > 1024 * 1024)
+        {
+            self.changes.pop_first();
         }
     }
 }
@@ -75,6 +200,12 @@ fn trim_tail(text: &mut String, limit: usize) {
         let low = text.ceil_char_boundary(text.len() - limit + 32);
         text.replace_range(..low, "[Earlier text truncated]\n");
     }
+}
+
+#[derive(Default)]
+pub struct Draft {
+    pub prompt: String,
+    pub attachments: Vec<Attachment>,
 }
 
 pub struct Conversation {
@@ -93,13 +224,12 @@ pub struct Conversation {
     pub busy: bool,
     pub auth_required: bool,
     pub history_cursor: Option<String>,
-    pub prompt: String,
-    pub attachments: Vec<Attachment>,
+    pub draft: Draft,
+    pub send_when_ready: bool,
     pub transcript: Transcript,
     pub history_visible: usize,
     pub unknown: VecDeque<String>,
     pub slash: Vec<(String, String)>,
-    pub changes: VecDeque<Edit>,
     pub terminals: BTreeMap<String, (String, Option<String>)>,
     pub pid: Option<u32>,
     replay: Option<Transcript>,
@@ -110,7 +240,7 @@ impl Conversation {
         Self {
             key,
             profile,
-            title: entry.map_or_else(|| "New conversation".into(), |entry| entry.title.clone()),
+            title: entry.map_or_else(|| NEW_CONVERSATION.into(), |entry| entry.title.clone()),
             session: entry.map(|entry| entry.id.clone()),
             native_codex: entry.is_some_and(|entry| entry.native_codex),
             signing_in: false,
@@ -123,18 +253,12 @@ impl Conversation {
             busy: false,
             auth_required: false,
             history_cursor: None,
-            prompt: String::new(),
-            attachments: Vec::new(),
-            transcript: Transcript {
-                messages: entry
-                    .map(|entry| entry.messages.clone())
-                    .unwrap_or_default(),
-                ..Default::default()
-            },
+            draft: Draft::default(),
+            send_when_ready: false,
+            transcript: Transcript::from_cache(entry),
             history_visible: 20,
             unknown: VecDeque::new(),
             slash: Vec::new(),
-            changes: VecDeque::new(),
             terminals: BTreeMap::new(),
             pid: None,
             replay: None,
@@ -160,7 +284,7 @@ impl Conversation {
                 .transcript
                 .messages
                 .iter()
-                .filter(|message| message.role != Role::Thought)
+                .filter(|message| message.role != Role::Thought && !message.text.is_empty())
                 .cloned()
                 .collect(),
         })
@@ -191,7 +315,8 @@ impl Conversation {
                 if !settings.is_empty() {
                     self.settings = settings;
                 }
-                if let Some(replay) = self.replay.take().filter(|_| replace_history) {
+                if let Some(mut replay) = self.replay.take().filter(|_| replace_history) {
+                    replay.restore_timestamps(&self.transcript);
                     self.transcript = replay;
                 }
             }
@@ -200,39 +325,35 @@ impl Conversation {
             Event::PromptStarted(text) => {
                 self.busy = true;
                 self.error = None;
-                if self.title == "New conversation" {
-                    self.title = text
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(54)
-                        .collect();
-                    if self.title.is_empty() {
-                        self.title = "Conversation".into();
-                    }
+                if self.title == NEW_CONVERSATION && self.transcript.turn == 0 {
+                    self.title = conversation_title(&text);
                 }
-                self.transcript.plan = Value::Null;
-                let mut message = Message {
-                    role: Role::User,
-                    text,
-                    id: None,
-                };
-                trim_tail(&mut message.text, MESSAGE_BYTES);
-                self.transcript.messages.push_back(message);
-                self.transcript.trim();
-                self.changes.clear();
+                self.transcript.begin();
+                self.transcript.active = true;
+                let mut message = Message::new(Role::User, text, None);
+                message.sent_at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|time| time.as_secs());
+                self.transcript.push(message, false);
                 self.terminals.clear();
             }
-            Event::PromptFinished(_) => self.busy = false,
+            Event::PromptFinished(_) => {
+                self.busy = false;
+                self.transcript.active = false;
+            }
             Event::Error {
                 message,
                 auth_required,
             } => {
                 self.replay = None;
                 self.busy = false;
+                self.transcript.active = false;
                 self.auth_required = auth_required;
                 self.signing_in = false;
+                if !auth_required {
+                    self.send_when_ready = false;
+                }
                 if auth_required {
                     self.ready = false;
                 }
@@ -243,35 +364,20 @@ impl Conversation {
                 self.signing_in = false;
                 self.ready = false;
                 self.busy = false;
+                self.send_when_ready = false;
+                self.transcript.active = false;
                 self.pid = None;
                 self.error = reason;
                 self.replay = None;
             }
             Event::Wrote(edit) => {
-                // Keep the first version and apply the last known write only if the edits
-                // were contiguous. External changes break the association.
-                if let Some(index) = self.changes.iter().position(|item| item.path == edit.path) {
-                    if let Some(old) = self.changes.remove(index) {
-                        let before = if edit.before.as_ref() == Some(&old.after) {
-                            old.before
-                        } else {
-                            edit.before
-                        };
-                        self.changes.push_back(Edit { before, ..edit });
-                    }
-                } else {
-                    self.changes.push_back(edit);
-                }
-                while self.changes.len() > 32
-                    || self
-                        .changes
-                        .iter()
-                        .map(|edit| edit.after.len() + edit.before.as_ref().map_or(0, String::len))
-                        .sum::<usize>()
-                        > CHANGE_LIMIT * 2
-                {
-                    self.changes.pop_front();
-                }
+                let transcript = &mut self.transcript;
+                transcript
+                    .changes
+                    .entry(transcript.turn)
+                    .or_default()
+                    .record_edit(edit);
+                transcript.trim_changes();
             }
             Event::TerminalLog { id, output, exit } => {
                 if self.terminals.len() >= 16
@@ -287,22 +393,41 @@ impl Conversation {
     }
 
     fn apply_update(&mut self, update: Update) {
+        let replaying = self.replay.is_some();
         let target = self.replay.as_mut().unwrap_or(&mut self.transcript);
         match update {
             Update::Message(message) => {
                 // Live user chunks mirror the locally submitted prompt. Loading uses
                 // a fresh transcript, so each replayed chunk appears just once.
-                if message.role != Role::User || self.replay.is_some() {
-                    self.replay
-                        .as_mut()
-                        .unwrap_or(&mut self.transcript)
-                        .push(message);
+                if message.role != Role::User || replaying {
+                    target.push(message, false);
                 }
             }
+            Update::MessageComplete(message) => target.push(message, true),
+            Update::ReplayTurn => target.begin(),
             Update::Tool { id, fields } => target.tool(id, fields),
+            Update::TurnDiff(diff) => {
+                target
+                    .changes
+                    .entry(target.turn)
+                    .or_default()
+                    .replace_diff(diff);
+                target.trim_changes();
+            }
+            Update::FileChanges(files) => {
+                target
+                    .changes
+                    .entry(target.turn)
+                    .or_default()
+                    .record_items(files);
+                target.trim_changes();
+            }
             Update::Plan(plan) => target.plan = plan,
             Update::Commands(commands) => self.slash = commands,
-            Update::Title(title) => self.title = title,
+            Update::Title(title) if !title.trim().is_empty() => {
+                self.title = conversation_title(&title)
+            }
+            Update::Title(_) => {}
             Update::Settings(settings) => {
                 self.settings.retain(|existing| {
                     existing.id.starts_with("_legacy_")
@@ -335,5 +460,29 @@ impl Conversation {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_titles_keep_the_full_first_line_and_repair_old_cache_entries() {
+        let text =
+            "Research the latest headline and summarize the outcome from at least two sources";
+        let mut conversation = Conversation::new(1, "codex".into(), None);
+        conversation.session = Some("test".into());
+        conversation.apply(Event::PromptStarted(format!("{text}\nMore instructions.")));
+        assert_eq!(conversation.title, text);
+
+        let mut old = conversation.metadata(PathBuf::new(), None).unwrap();
+        old.title = text.chars().take(54).collect();
+        old.repair_legacy_title();
+        assert_eq!(old.title, text);
+
+        old.title = "Named by the agent".into();
+        old.repair_legacy_title();
+        assert_eq!(old.title, "Named by the agent");
     }
 }

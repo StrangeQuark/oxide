@@ -1227,11 +1227,11 @@ fn convert_update(mut value: Value) -> Option<Update> {
         } else {
             String::new()
         };
-        return Some(Update::Message(Message {
+        return Some(Update::Message(Message::new(
             role,
-            text: capped(&text, 96 * 1024),
-            id: value["messageId"].as_str().map(|id| capped(id, 256)),
-        }));
+            capped(&text, 96 * 1024),
+            value["messageId"].as_str().map(|id| capped(id, 256)),
+        )));
     }
     Some(match kind.as_str() {
         "tool_call" | "tool_call_update" => {
@@ -1251,7 +1251,7 @@ fn convert_update(mut value: Value) -> Option<Update> {
                 .cloned()
                 .collect(),
         )),
-        "session_info_update" => Update::Title(capped(value["title"].as_str()?, 180)),
+        "session_info_update" => Update::Title(value["title"].as_str()?.to_owned()),
         "available_commands_update" => Update::Commands(
             value["availableCommands"]
                 .as_array()?

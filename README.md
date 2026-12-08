@@ -20,9 +20,9 @@ Run without a path to reopen the most recent workspace or select a folder. Nativ
 ## Workflow
 
 1. Open a workspace and select **Workspace Trust** in the status bar when you are ready to run agents there.
-2. Open **View → Agents** and select **Install…** for the agent you want. For Codex, select **Sign in with ChatGPT** in the Assistant and finish in your browser. Oxide detects completion automatically and shows **New conversation** once Codex confirms your account and loads models. Select **Sign out** next to **History** to sign out of native Codex. Other agents have their own sign-in methods.
-3. Enter a prompt and press **Enter** to send it. Use **+** for the active file, selected editor text, or a compatible image. Type `@` to find and explicitly attach a workspace file. Type `/` for commands the agent advertises. Use **Stop** to interrupt a running turn.
-4. Review agent permission choices and requested terminal commands. Use **Review workspace diff** for the Git working tree and **Changes made through Oxide** for reversible client-mediated edits.
+2. Open **View → Agents** and select **Install…** for the agent you want. For Codex, select **Sign in with ChatGPT** in the Assistant and finish in your browser. Oxide shows the composer once Codex confirms your account and loads models. Select **Sign out** next to **History** to sign out of native Codex. Other agents have their own sign-in methods.
+3. Pick one of the five recent conversations, select **+ New** to open a blank conversation, or press **Enter** in the composer to start and send in one step. Use **+** for the active file, selected editor text, or a compatible image once connected. Type `@` to find and explicitly attach a workspace file. Type `/` for commands the agent advertises. Use **Stop** to interrupt a running turn.
+4. Review agent permission choices and requested terminal commands. Use **View changes** under a reply to inspect its file diffs. Client-mediated edits can be undone from that view. **Source Control** shows the Git working tree.
 5. Select **History** to reopen a conversation. When the agent supports history loading, Oxide reloads the native transcript. The local transcript cache is available when restoration is unsupported.
 
 | Shortcut | Action |

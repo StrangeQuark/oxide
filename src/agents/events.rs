@@ -1,3 +1,4 @@
+use super::changes::FileChange;
 use crate::workspace::Edit;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,13 +15,19 @@ pub enum Role {
     Thought,
 }
 
-impl Role {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::User => "You",
-            Self::Agent => "Agent",
-            Self::Thought => "Reasoning",
-        }
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagePhase {
+    #[default]
+    Unknown,
+    Commentary,
+    PartialAnswer,
+    FinalAnswer,
+}
+
+impl MessagePhase {
+    fn is_unknown(&self) -> bool {
+        *self == Self::Unknown
     }
 }
 
@@ -30,6 +37,34 @@ pub struct Message {
     pub text: String,
     #[serde(skip)]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "MessagePhase::is_unknown")]
+    pub phase: MessagePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<u64>,
+    #[serde(default)]
+    pub turn: u64,
+}
+
+impl Message {
+    pub fn new(role: Role, text: String, id: Option<String>) -> Self {
+        Self {
+            role,
+            text,
+            id,
+            phase: MessagePhase::Unknown,
+            sent_at: None,
+            turn: 0,
+        }
+    }
+
+    pub fn is_activity(&self) -> bool {
+        !self.text.is_empty()
+            && (self.role == Role::Thought || self.phase == MessagePhase::Commentary)
+    }
+
+    pub fn is_reply(&self) -> bool {
+        !self.text.is_empty() && self.role == Role::Agent && self.phase != MessagePhase::Commentary
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -123,7 +158,11 @@ pub struct Capabilities {
 #[derive(Debug)]
 pub enum Update {
     Message(Message),
+    MessageComplete(Message),
+    ReplayTurn,
     Tool { id: String, fields: Value },
+    TurnDiff(Vec<FileChange>),
+    FileChanges(Vec<FileChange>),
     Plan(Value),
     Title(String),
     Commands(Vec<(String, String)>),
