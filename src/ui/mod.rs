@@ -5,8 +5,8 @@ mod workbench;
 
 use crate::app::{Dialog, Ide, Sidebar};
 use eframe::egui::{
-    self, Button, Color32, Frame, Key, Margin, Modifiers, Panel, PointerButton, RichText, Sense,
-    Ui, Vec2, ViewportCommand,
+    self, Button, Color32, CursorIcon, Frame, Key, Margin, Modifiers, Panel, PointerButton,
+    RichText, Sense, Ui, Vec2, ViewportCommand,
 };
 
 pub fn accent(ui: &Ui) -> Color32 {
@@ -86,7 +86,7 @@ fn window_button(ui: &mut Ui, icon: WindowIcon) -> bool {
 }
 
 fn resize_window(ui: &Ui) {
-    use egui::{CursorIcon, ResizeDirection, pos2};
+    use egui::{ResizeDirection, pos2};
 
     const BORDER: f32 = 6.0;
     let Some((pointer, pressed)) = ui.input(|input| {
@@ -357,12 +357,23 @@ impl Ide {
                 }
             });
             ui.menu_button("View", |ui| {
-                let mut changed = ui.checkbox(&mut self.prefs.explorer, "Explorer").changed();
+                let mut changed = ui
+                    .checkbox(&mut self.prefs.explorer, "Explorer")
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .changed();
                 changed |= ui
                     .checkbox(&mut self.prefs.assistant, "Assistant")
+                    .on_hover_cursor(CursorIcon::PointingHand)
                     .changed();
-                changed |= ui.checkbox(&mut self.prefs.terminal, "Terminal").changed();
-                if ui.checkbox(&mut self.prefs.dark, "Dark theme").changed() {
+                changed |= ui
+                    .checkbox(&mut self.prefs.terminal, "Terminal")
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .changed();
+                if ui
+                    .checkbox(&mut self.prefs.dark, "Dark theme")
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .changed()
+                {
                     self.style();
                     changed = true;
                 }
@@ -609,7 +620,9 @@ impl Ide {
                 ui.label(format!("Configuration · {}", self.locations.config.display()));
                 ui.label(format!("State · {}", self.locations.state.display()));
                 if let Some(error) = &self.detail {
-                    egui::CollapsingHeader::new("Last operation details").show(ui, |ui| { ui.monospace(error); });
+                    egui::CollapsingHeader::new("Last operation details")
+                        .show(ui, |ui| { ui.monospace(error); })
+                        .header_response.on_hover_cursor(CursorIcon::PointingHand);
                 }
                 if let Some(index) = self.thread.and_then(|key| self.thread_index(key)) {
                     let thread = &self.conversations[index];

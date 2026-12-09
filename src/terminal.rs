@@ -207,17 +207,20 @@ impl Terminal {
         let height = 18.0;
         let (rect, _) =
             ui.allocate_exact_size(ui.available_size().max(vec2(32.0, 36.0)), Sense::hover());
-        let response = ui.interact(
-            rect,
-            ui.scope_id().with(("pty", self.id)),
-            Sense::click_and_drag(),
-        );
+        let response = ui
+            .interact(
+                rect,
+                ui.scope_id().with(("pty", self.id)),
+                Sense::click_and_drag(),
+            )
+            .on_hover_and_drag_cursor(egui::CursorIcon::Text);
         ui.ctx()
             .data_mut(|data| data.insert_temp(egui::Id::unique("focused-pty"), response.id));
         if accept_input && (focus || response.clicked() || response.drag_started()) {
             response.request_focus();
         }
-        if accept_input && response.has_focus() {
+        let focused = accept_input && response.has_focus();
+        if focused {
             ui.memory_mut(|memory| {
                 memory.set_focus_lock_filter(
                     response.id,
@@ -302,7 +305,7 @@ impl Terminal {
                 selection.update(point, side);
             }
         }
-        if accept_input && response.has_focus() {
+        if focused {
             for event in ui.input(|i| i.events.clone()) {
                 match event {
                     egui::Event::Text(text) => input.extend(text.bytes()),
@@ -367,6 +370,9 @@ impl Terminal {
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 3.0, background);
         let cells = term.renderable_content();
+        let cursor_color = indexed_color(NamedColor::Cursor as usize, dark);
+        let filled_cursor =
+            focused && cells.display_offset == 0 && cells.cursor.shape == CursorShape::Block;
         let location = |point: Point| {
             let row = point.line.0 + cells.display_offset as i32;
             pos2(
@@ -409,6 +415,10 @@ impl Terminal {
                 bg = ui.visuals().selection.bg_fill;
                 fg = ui.visuals().text_color();
             }
+            if filled_cursor && cell.point == cells.cursor.point {
+                bg = cursor_color;
+                fg = background;
+            }
             let area = Rect::from_min_size(pos, vec2(cell_width, height));
             if bg != background {
                 painter.rect_filled(area, 0.0, bg);
@@ -433,20 +443,25 @@ impl Terminal {
                 );
             }
         }
-        if cells.cursor.shape != CursorShape::Hidden && cells.display_offset == 0 {
+        if cells.cursor.shape != CursorShape::Hidden && cells.display_offset == 0 && !filled_cursor
+        {
             let pos = location(cells.cursor.point);
             let cursor = Rect::from_min_size(pos, Vec2::new(width, height));
-            let color = indexed_color(NamedColor::Cursor as usize, dark);
             match cells.cursor.shape {
                 CursorShape::Beam => painter.line_segment(
                     [cursor.left_top(), cursor.left_bottom()],
-                    Stroke::new(1.5, color),
+                    Stroke::new(1.5, cursor_color),
                 ),
                 CursorShape::Underline => painter.line_segment(
                     [cursor.left_bottom(), cursor.right_bottom()],
-                    Stroke::new(1.5, color),
+                    Stroke::new(1.5, cursor_color),
                 ),
-                _ => painter.rect_stroke(cursor, 0.0, Stroke::new(1.0, color), StrokeKind::Inside),
+                _ => painter.rect_stroke(
+                    cursor,
+                    0.0,
+                    Stroke::new(1.0, cursor_color),
+                    StrokeKind::Inside,
+                ),
             };
         }
     }

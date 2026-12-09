@@ -320,6 +320,7 @@ impl Ide {
         } else {
             egui::Visuals::light()
         };
+        visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
         let rgb = |r, g, b| egui::Color32::from_rgb(r, g, b);
         if self.prefs.dark {
             visuals.panel_fill = rgb(22, 27, 37);

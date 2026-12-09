@@ -10,8 +10,8 @@ use crate::{
     git,
 };
 use eframe::egui::{
-    self, Align, Button, Frame, Key, Layout, Margin, Modifiers, Panel, RichText, ScrollArea,
-    TextEdit, Ui,
+    self, Align, Button, CursorIcon, Frame, Key, Layout, Margin, Modifiers, Panel, RichText,
+    ScrollArea, TextEdit, Ui,
 };
 use serde_json::Value;
 use std::{
@@ -62,7 +62,9 @@ impl Ide {
                     for spec in &self.config.agents {
                         ui.selectable_value(&mut selected, spec.id.clone(), &spec.name);
                     }
-                });
+                })
+                .response
+                .on_hover_cursor(CursorIcon::PointingHand);
             if selected != self.agent {
                 self.agent = selected;
                 self.thread = self
@@ -686,17 +688,22 @@ fn conversation_panel(
         .show(ui, |ui| {
             render_transcript(ui, thread, workspace, action);
             if !thread.terminals.is_empty() {
-                egui::CollapsingHeader::new("Client terminal output").show(ui, |ui| {
-                    for (id, (output, exit)) in &thread.terminals {
-                        egui::CollapsingHeader::new(format!(
-                            "{id} · {}",
-                            exit.as_deref().unwrap_or("Output")
-                        ))
-                        .show(ui, |ui| {
-                            console_output(ui, output);
-                        });
-                    }
-                });
+                egui::CollapsingHeader::new("Client terminal output")
+                    .show(ui, |ui| {
+                        for (id, (output, exit)) in &thread.terminals {
+                            egui::CollapsingHeader::new(format!(
+                                "{id} · {}",
+                                exit.as_deref().unwrap_or("Output")
+                            ))
+                            .show(ui, |ui| {
+                                console_output(ui, output);
+                            })
+                            .header_response
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        }
+                    })
+                    .header_response
+                    .on_hover_cursor(CursorIcon::PointingHand);
             }
         });
 }
@@ -1115,7 +1122,9 @@ fn render_activity<'a>(
                     ))
                     .on_hover_text(status);
                 }
-            });
+            })
+            .header_response
+            .on_hover_cursor(CursorIcon::PointingHand);
     }
     for tool in thread
         .transcript
@@ -1163,26 +1172,29 @@ fn render_activity<'a>(
                                 if ui.link(path).clicked() {
                                     *action = Some(Action::Link(path.into()));
                                 }
-                                egui::CollapsingHeader::new("Agent-reported diff").show(ui, |ui| {
-                                    let diff = git::text_diff(
-                                        block["oldText"].as_str().unwrap_or_default(),
-                                        block["newText"].as_str().unwrap_or_default(),
-                                    );
-                                    ScrollArea::both().max_height(210.0).show_rows(
-                                        ui,
-                                        19.0,
-                                        diff.len(),
-                                        |ui, rows| {
-                                            for (tag, line) in &diff[rows] {
-                                                ui.label(
-                                                    RichText::new(line).monospace().color(
-                                                        super::workbench::diff_color(ui, *tag),
-                                                    ),
-                                                );
-                                            }
-                                        },
-                                    );
-                                });
+                                egui::CollapsingHeader::new("Agent-reported diff")
+                                    .show(ui, |ui| {
+                                        let diff = git::text_diff(
+                                            block["oldText"].as_str().unwrap_or_default(),
+                                            block["newText"].as_str().unwrap_or_default(),
+                                        );
+                                        ScrollArea::both().max_height(210.0).show_rows(
+                                            ui,
+                                            19.0,
+                                            diff.len(),
+                                            |ui, rows| {
+                                                for (tag, line) in &diff[rows] {
+                                                    ui.label(
+                                                        RichText::new(line).monospace().color(
+                                                            super::workbench::diff_color(ui, *tag),
+                                                        ),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    })
+                                    .header_response
+                                    .on_hover_cursor(CursorIcon::PointingHand);
                             }
                             "terminal" => {
                                 if let Some(id) = block["terminalId"].as_str()
@@ -1206,6 +1218,7 @@ fn render_activity<'a>(
                 }
             })
             .header_response
+            .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(label);
     }
 }
@@ -1225,7 +1238,7 @@ fn setting_picker(ui: &mut Ui, key: u64, setting: &Setting, enabled: bool) -> Op
         .find(|choice| choice.value == setting.current)
         .map_or(setting.label.as_str(), |choice| choice.label.as_str());
     ui.add_enabled_ui(enabled, |ui| {
-        egui::ComboBox::from_id_salt((key, &setting.id))
+        let picker = egui::ComboBox::from_id_salt((key, &setting.id))
             .selected_text(label)
             .width(width)
             .truncate()
@@ -1237,11 +1250,11 @@ fn setting_picker(ui: &mut Ui, key: u64, setting: &Setting, enabled: bool) -> Op
                         .clicked()
                         .then(|| Action::Setting(setting.id.clone(), choice.value.clone()))
                 })
-            })
+            });
+        picker.response.on_hover_cursor(CursorIcon::PointingHand);
+        picker.inner.flatten()
     })
     .inner
-    .inner
-    .flatten()
 }
 
 fn render_message(ui: &mut Ui, text: &str, action: &mut Option<Action>) {
@@ -1258,6 +1271,8 @@ fn render_message(ui: &mut Ui, text: &str, action: &mut Option<Action>) {
                 .max_height(300.0)
                 .show(ui, |ui| markdown::render(ui, text, &mut link));
         });
+        full.header_response
+            .on_hover_cursor(CursorIcon::PointingHand);
         if full.body_response.is_none() {
             markdown::render(ui, &text[start..], &mut link);
         }
