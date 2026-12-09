@@ -8,7 +8,9 @@ use crate::{
     app::{Dialog, Ide, Pending},
     editor::label,
 };
-use eframe::egui::{self, Align, Button, Key, Modal, RichText, ScrollArea, TextEdit, Ui};
+use eframe::egui::{
+    self, Align, Button, CursorIcon, Key, Modal, RichText, ScrollArea, TextEdit, Ui,
+};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf};
 
@@ -186,7 +188,7 @@ impl Ide {
                                     ui.monospace(asset.install_steps());
                                 }
                             });
-                        });
+                        }).header_response.on_hover_cursor(CursorIcon::PointingHand);
                         if primary(ui, if installed.is_some() { "Confirm update" } else { "Confirm installation" }).clicked() {
                             let result = self.change_managed_agent(id, false);
                             if result.is_ok() { next = Some(Dialog::Agents); keep = false; }
@@ -206,8 +208,8 @@ impl Ide {
                 Dialog::New { directory, base, input } => {
                     ui.heading("Create workspace item");
                     ui.horizontal(|ui| {
-                        ui.radio_value(directory, false, "File");
-                        ui.radio_value(directory, true, "Folder");
+                        ui.radio_value(directory, false, "File").on_hover_cursor(CursorIcon::PointingHand);
+                        ui.radio_value(directory, true, "Folder").on_hover_cursor(CursorIcon::PointingHand);
                     });
                     ui.weak(base.display().to_string());
                     let enter = text_field(ui, input, "Name", focus);
@@ -319,7 +321,7 @@ impl Ide {
                     ui.heading("Search Workspace");
                     let response = ui.add(TextEdit::singleline(query).desired_width(f32::INFINITY).hint_text("Search file contents"));
                     if focus { response.request_focus(); }
-                    if ui.checkbox(regex, "Regular expression").changed() || response.changed() {
+                    if ui.checkbox(regex, "Regular expression").on_hover_cursor(CursorIcon::PointingHand).changed() || response.changed() {
                         self.search(query.clone(), *regex);
                     }
                     if self.searching { ui.spinner(); }
@@ -368,7 +370,7 @@ impl Ide {
                                 for (index, changed) in changes.files.iter().enumerate() {
                                     ui.selectable_value(file, index, changed.path_in(workspace).display().to_string());
                                 }
-                            });
+                            }).response.on_hover_cursor(CursorIcon::PointingHand);
                         let selected = &changes.files[*file];
                         ui.horizontal(|ui| {
                             diff_counts(ui, selected.added, selected.removed);
@@ -483,7 +485,9 @@ impl Ide {
                         ui.heading("Tool permission");
                         ui.label(title);
                         if !details.is_empty() {
-                            egui::CollapsingHeader::new("Tool arguments").show(ui, |ui| { ui.monospace(details); });
+                            egui::CollapsingHeader::new("Tool arguments")
+                                .show(ui, |ui| { ui.monospace(details); })
+                                .header_response.on_hover_cursor(CursorIcon::PointingHand);
                         }
                         ui.horizontal_wrapped(|ui| {
                             for option in options {
@@ -502,7 +506,7 @@ impl Ide {
                         if !env.is_empty() {
                             egui::CollapsingHeader::new(format!("Environment overrides ({})", env.len())).show(ui, |ui| {
                                 for (key, value) in env { ui.monospace(format!("{key} = {value:?}")); }
-                            });
+                            }).header_response.on_hover_cursor(CursorIcon::PointingHand);
                         }
                         ui.horizontal(|ui| {
                             if primary(ui, "Run once").clicked() { action = Some(Decision::Allow); }
@@ -645,7 +649,11 @@ fn form(ui: &mut Ui, pending: &mut Pending) -> Option<Decision> {
                     );
                 for (value, title) in options.take(60) {
                     let mut checked = selected.contains(&value);
-                    if ui.checkbox(&mut checked, title).changed() {
+                    if ui
+                        .checkbox(&mut checked, title)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .changed()
+                    {
                         if checked {
                             selected.push(value);
                         } else {
@@ -740,7 +748,9 @@ fn choose(ui: &mut Ui, key: &str, entry: &mut String, choices: &[(String, String
             for (value, title) in choices {
                 ui.selectable_value(entry, value.clone(), title);
             }
-        });
+        })
+        .response
+        .on_hover_cursor(CursorIcon::PointingHand);
 }
 
 pub fn parse_link(url: &str, root: &std::path::Path) -> Option<(PathBuf, Option<usize>)> {

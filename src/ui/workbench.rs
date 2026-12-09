@@ -6,8 +6,8 @@ use crate::{
     workspace::{EDIT_LIMIT, TreeRow},
 };
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, FontId, Frame, Layout, Margin, RichText, ScrollArea,
-    TextEdit, Ui, pos2,
+    self, Align, Align2, Button, Color32, CursorIcon, FontId, Frame, Layout, Margin, RichText,
+    ScrollArea, TextEdit, Ui, pos2,
     text::{CCursor, CCursorRange},
     vec2,
 };
@@ -198,9 +198,11 @@ impl Ide {
                                     if ui
                                         .add(
                                             egui::Label::new(path.display().to_string())
+                                                .selectable(false)
                                                 .truncate()
                                                 .sense(egui::Sense::click()),
                                         )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
                                         .on_hover_text("Open diff")
                                         .clicked()
                                     {
@@ -683,8 +685,11 @@ fn tree_row(
                 } else {
                     ui.visuals().weak_text_color()
                 };
-                ui.label(RichText::new(marker).color(foreground).monospace());
-                ui.add(Button::selectable(selected.as_ref() == Some(path), label(path)).truncate())
+                ui.add(
+                    Button::selectable(selected.as_ref() == Some(path), label(path))
+                        .left_text(RichText::new(marker).color(foreground).monospace())
+                        .truncate(),
+                )
             })
         })
         .inner
