@@ -441,6 +441,110 @@ impl Ide {
                         keep = false;
                     }
                 }
+                Dialog::CodexInfo { title, text } => {
+                    ui.heading(*title);
+                    ScrollArea::vertical().max_height(380.0).show(ui, |ui| { ui.label(text.as_str()); });
+                }
+                Dialog::CodexFeedback { key, input, classification, include_logs } => {
+                    ui.heading("Codex feedback");
+                    ui.horizontal_wrapped(|ui| {
+                        for (value, label) in [
+                            ("bug", "Bug"), ("bad_result", "Bad result"),
+                            ("good_result", "Good result"), ("other", "Other"),
+                        ] {
+                            ui.selectable_value(classification, value, label);
+                        }
+                    });
+                    let response = ui.add(TextEdit::multiline(input)
+                        .desired_width(f32::INFINITY).desired_rows(4).char_limit(2000)
+                        .hint_text("What would you like OpenAI to know?"));
+                    if focus { response.request_focus(); }
+                    ui.checkbox(include_logs, "Include Codex session logs").on_hover_cursor(CursorIcon::PointingHand);
+                    if ui.add_enabled(!input.trim().is_empty(), Button::new("Send feedback to OpenAI")).clicked() {
+                        self.send_agent(*key, Command::CodexFeedback {
+                            text: input.trim().into(),
+                            classification,
+                            include_logs: *include_logs,
+                        });
+                        keep = false;
+                    }
+                }
+                Dialog::CodexReview { key, branch } => {
+                    ui.heading("Code review");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.selectable_label(branch.is_none(), "Uncommitted changes").clicked() {
+                            *branch = None;
+                        }
+                        if ui.selectable_label(branch.is_some(), "Compare with a branch").clicked() && branch.is_none() {
+                            *branch = Some(String::new());
+                        }
+                    });
+                    if let Some(branch) = branch {
+                        ui.add(TextEdit::singleline(branch).char_limit(512)
+                            .desired_width(f32::INFINITY).hint_text("Base branch"));
+                        if !self.git.branches.is_empty() {
+                            egui::ComboBox::from_id_salt("codex-review-branch")
+                                .selected_text("Local branches")
+                                .show_ui(ui, |ui| {
+                                    for name in &self.git.branches {
+                                        if ui.selectable_label(branch == name, name).clicked() {
+                                            branch.clone_from(name);
+                                            ui.close();
+                                        }
+                                    }
+                                }).response.on_hover_cursor(CursorIcon::PointingHand);
+                        }
+                    }
+                    if ui.add_enabled(branch.as_deref().is_none_or(|name| !name.trim().is_empty()), Button::new("Start review")).clicked() {
+                        let command = branch.as_deref().map_or_else(|| "/review".into(), |name| format!("/review {}", name.trim()));
+                        let result = self.run_codex_command(*key, command);
+                        keep = result.is_err();
+                        self.report(result);
+                    }
+                }
+                Dialog::CodexRename { key, name } => {
+                    ui.heading("Rename conversation");
+                    let response = ui.add(TextEdit::singleline(name).char_limit(160).desired_width(f32::INFINITY));
+                    if focus { response.request_focus(); }
+                    let enter = response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+                    let valid = !name.trim().is_empty();
+                    if (ui.add_enabled(valid, Button::new("Rename")).clicked() || enter) && valid {
+                        let result = self.run_codex_command(*key, format!("/rename {}", name.trim()));
+                        keep = result.is_err();
+                        self.report(result);
+                    }
+                }
+                Dialog::CodexGoal { key, objective, status } => {
+                    ui.heading("Codex goal");
+                    if let Some(status) = status.as_deref() {
+                        ui.weak(format!("Status · {status}"));
+                    }
+                    let response = ui.add(TextEdit::multiline(objective).char_limit(4000).desired_rows(3)
+                        .desired_width(f32::INFINITY).hint_text("Objective"));
+                    if focus { response.request_focus(); }
+                    let mut command = None;
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(!objective.trim().is_empty(), Button::new("Set goal")).clicked() {
+                            command = Some(format!("/goal set {}", objective.trim()));
+                        }
+                        if let Some(status) = status.as_deref() {
+                            if status == "active" && ui.button("Pause").clicked() {
+                                command = Some("/goal pause".into());
+                            }
+                            if status == "paused" && ui.button("Resume").clicked() {
+                                command = Some("/goal resume".into());
+                            }
+                            if ui.button("Clear goal").clicked() {
+                                command = Some("/goal clear".into());
+                            }
+                        }
+                    });
+                    if let Some(command) = command {
+                        let result = self.run_codex_command(*key, command);
+                        keep = result.is_err();
+                        self.report(result);
+                    }
+                }
             }
             if keep {
                 ui.separator();
@@ -529,7 +633,7 @@ impl Ide {
     }
 }
 
-fn copy_diff(ui: &mut Ui, lines: &crate::git::Diff) {
+pub(super) fn copy_diff(ui: &mut Ui, lines: &crate::git::Diff) {
     if ui.button("Copy diff").clicked() {
         ui.ctx().copy_text(
             lines

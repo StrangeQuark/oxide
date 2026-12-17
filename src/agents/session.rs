@@ -204,6 +204,7 @@ fn trim_tail(text: &mut String, limit: usize) {
 
 #[derive(Default)]
 pub struct Draft {
+    pub ide_context: bool,
     pub prompt: String,
     pub attachments: Vec<Attachment>,
 }
@@ -293,7 +294,13 @@ impl Conversation {
     pub fn apply(&mut self, event: Event) {
         match event {
             Event::Process(pid) => self.pid = Some(pid),
-            Event::OpenLogin(_) | Event::CodexFinishingSignIn | Event::CodexAccount(_) => {}
+            Event::OpenLogin(_)
+            | Event::CodexFinishingSignIn
+            | Event::CodexAccount(_)
+            | Event::CodexFork(_)
+            | Event::CodexGoal { .. }
+            | Event::CodexCommandFinished { .. }
+            | Event::Notice(_) => {}
             Event::Connected {
                 capabilities, auth, ..
             } => {
@@ -336,6 +343,13 @@ impl Conversation {
                     .ok()
                     .map(|time| time.as_secs());
                 self.transcript.push(message, false);
+                self.terminals.clear();
+            }
+            Event::AgentTurnStarted => {
+                self.busy = true;
+                self.error = None;
+                self.transcript.begin();
+                self.transcript.active = true;
                 self.terminals.clear();
             }
             Event::PromptFinished(_) => {

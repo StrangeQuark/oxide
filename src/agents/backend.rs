@@ -25,6 +25,12 @@ pub enum Command {
         attachments: Vec<Attachment>,
     },
     Stop,
+    CodexCommand(String),
+    CodexFeedback {
+        text: String,
+        classification: &'static str,
+        include_logs: bool,
+    },
     Authenticate(String),
     Setting {
         id: String,

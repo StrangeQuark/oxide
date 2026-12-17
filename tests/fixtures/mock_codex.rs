@@ -10,6 +10,7 @@ pub fn run() {
     let mut signed_in = matches!(mode.as_str(), "signed-in" | "empty-models")
         || store.as_ref().is_some_and(|path| path.is_file());
     let mut stale_account_reads = 0u8;
+    let mut rate_limit_reads = 0;
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         let value: Value = serde_json::from_str(&line).unwrap();
         let params = &value["params"];
@@ -31,6 +32,27 @@ pub fn run() {
                     if stale_account_reads == 0 {
                         notify("account/updated", json!({"authMode":"chatgpt"}));
                     }
+                }
+            }
+            Some("account/rateLimits/read") => {
+                rate_limit_reads += 1;
+                if rate_limit_reads == 1 {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    reply(json!({
+                        "rateLimits": {"primary": {"usedPercent": 100}},
+                        "rateLimitsByLimitId": {"codex": {
+                            "primary": {"usedPercent": 13, "windowDurationMins": 300, "resetsAt": now + 3600},
+                            "secondary": {"usedPercent": 90, "windowDurationMins": 10080, "resetsAt": now + 200000}
+                        }}
+                    }));
+                } else {
+                    println!(
+                        "{}",
+                        json!({"id":id,"error":{"code":-32603,"message":"Fixture service unavailable"}})
+                    );
                 }
             }
             Some("account/login/start") => {
@@ -80,8 +102,24 @@ pub fn run() {
             Some("model/list") if mode == "empty-models" => reply(json!({"data":[]})),
             Some("model/list") => reply(
                 json!({"data":[{"model":"fixture-model","displayName":"Fixture Model",
-                "supportedReasoningEfforts":[{"reasoningEffort":"low"}],"defaultReasoningEffort":"low"}]}),
+                "supportedReasoningEfforts":[{"reasoningEffort":"low"}],"defaultReasoningEffort":"low",
+                "serviceTiers":[{"id":"priority","name":"Fast","description":"1.5x speed"}]}]}),
             ),
+            Some("thread/settings/update") => {
+                assert_eq!(params["threadId"], thread);
+                assert!(matches!(
+                    params["collaborationMode"]["mode"].as_str(),
+                    Some("plan" | "default")
+                ));
+                assert_eq!(
+                    params["collaborationMode"]["settings"]["model"],
+                    "fixture-model"
+                );
+                assert!(
+                    params["collaborationMode"]["settings"]["developer_instructions"].is_null()
+                );
+                reply(json!({}));
+            }
             Some("turn/start") => {
                 assert_eq!(params["threadId"], thread);
                 assert_eq!(params["model"], "fixture-model");
@@ -99,6 +137,18 @@ pub fn run() {
                         );
                         assert_eq!(params["approvalPolicy"], "on-request");
                     }
+                    "Planning fixture" => {
+                        assert_eq!(params["sandboxPolicy"]["type"], "readOnly");
+                        assert_eq!(params["approvalPolicy"], "never");
+                        assert_eq!(params["collaborationMode"]["mode"], "plan");
+                        assert_eq!(params["serviceTierForTurn"], "priority");
+                        assert_eq!(params["input"].as_array().unwrap().len(), 1);
+                    }
+                    "Standard speed fixture" => {
+                        assert!(params.get("collaborationMode").is_none());
+                        assert_eq!(params["sandboxPolicy"]["type"], "workspaceWrite");
+                        assert_eq!(params["serviceTierForTurn"], "default");
+                    }
                     _ => {
                         assert_eq!(params["sandboxPolicy"]["type"], "workspaceWrite");
                         assert_eq!(params["sandboxPolicy"]["networkAccess"], false);
@@ -110,7 +160,34 @@ pub fn run() {
                     "turn/started",
                     json!({"threadId":thread,"turn":{"id":"fixture-turn"}}),
                 );
-                if matches!(prompt, "Full access fixture" | "Read only fixture") {
+                if prompt.starts_with("Create an AGENTS.md scaffold")
+                    || matches!(
+                        prompt,
+                        "Full access fixture"
+                            | "Read only fixture"
+                            | "Planning fixture"
+                            | "Standard speed fixture"
+                    )
+                {
+                    if prompt.starts_with("Create an AGENTS.md scaffold") {
+                        assert!(prompt.contains("leave it unchanged"));
+                    }
+                    if prompt == "Planning fixture" {
+                        for (thread_id, used) in
+                            [(thread.as_str(), 279_332), ("other-thread", 475_000)]
+                        {
+                            notify(
+                                "thread/tokenUsage/updated",
+                                json!({
+                                    "threadId":thread_id, "turnId":"fixture-turn",
+                                    "tokenUsage":{
+                                        "last":{"totalTokens":used}, "total":{"totalTokens":500_000},
+                                        "modelContextWindow":475_000
+                                    }
+                                }),
+                            );
+                        }
+                    }
                     notify(
                         "turn/completed",
                         json!({"threadId":thread,"turn":{"id":"fixture-turn","status":"completed"}}),
@@ -121,6 +198,81 @@ pub fn run() {
                     "threadId":thread,"turnId":"fixture-turn","command":"printf fixture","availableDecisions":["accept","decline"]
                 }});
                 println!("{request}");
+            }
+            Some("thread/compact/start" | "review/start") => {
+                assert_eq!(params["threadId"], thread);
+                let review = value["method"] == "review/start";
+                if review {
+                    assert_eq!(
+                        params["target"],
+                        json!({"type":"baseBranch","branch":"main"})
+                    );
+                    reply(json!({"turn":{"id":"fixture-turn","status":"inProgress"}}));
+                } else {
+                    reply(json!({}));
+                }
+                notify(
+                    "turn/started",
+                    json!({"threadId":thread,"turn":{"id":"fixture-turn"}}),
+                );
+                if review {
+                    notify(
+                        "item/completed",
+                        json!({"threadId":thread,"turnId":"fixture-turn",
+                        "item":{"id":"review","type":"exitedReviewMode","review":"Fixture review"}}),
+                    );
+                }
+                notify(
+                    "turn/completed",
+                    json!({"threadId":thread,"turn":{"id":"fixture-turn","status":"completed"}}),
+                );
+            }
+            Some("thread/fork") => {
+                assert_eq!(params["threadId"], thread);
+                reply(json!({"thread":{"id":"fork-fixture","name":"Fork fixture"}}));
+            }
+            Some("thread/name/set") => {
+                assert_eq!(params["threadId"], thread);
+                assert_eq!(params["name"], "Fixture title");
+                reply(json!({}));
+            }
+            Some("mcpServerStatus/list") => {
+                assert_eq!(params["threadId"], thread);
+                reply(
+                    json!({"data":[{"name":"Fixture MCP","authStatus":"oAuth","tools":{"read_fixture":{}}}]}),
+                );
+            }
+            Some("thread/goal/get") => {
+                reply(json!({"goal":{"objective":"Fixture goal","status":"active"}}));
+            }
+            Some("thread/goal/set") => {
+                assert_eq!(params["threadId"], thread);
+                match params["status"].as_str() {
+                    Some("active") => {
+                        assert_eq!(params["objective"], "Fixture goal");
+                        reply(json!({}));
+                        notify(
+                            "turn/started",
+                            json!({"threadId":thread,"turn":{"id":"goal-turn"}}),
+                        );
+                    }
+                    Some("paused") => {
+                        assert!(params.get("objective").is_none());
+                        reply(json!({}));
+                        notify(
+                            "turn/completed",
+                            json!({"threadId":thread,"turn":{"id":"goal-turn","status":"interrupted"}}),
+                        );
+                    }
+                    _ => panic!("Unexpected goal action"),
+                }
+            }
+            Some("feedback/upload") => {
+                assert_eq!(params["threadId"], thread);
+                assert_eq!(params["includeLogs"], false);
+                assert_eq!(params["reason"], "Fixture feedback");
+                assert_eq!(params["classification"], "bug");
+                reply(json!({"threadId":thread}));
             }
             Some("thread/turns/list") => reply(
                 json!({"data":[{"id":"fixture-turn","startedAt":1765123200,"items":[

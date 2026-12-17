@@ -2,6 +2,7 @@ use crate::{
     agents::{
         CodexMode,
         backend::{Attachment, Command, Launch},
+        codex::{allowed_during_turn, slash_command},
         events::{AuthTerminal, Event, HistoryItem, Question, Update},
         install,
         manager::AgentManager,
@@ -41,7 +42,8 @@ pub enum Task {
     Refresh(Vec<BufferChange>),
     Git(Result<git::Status>),
     GitCommand(Result<String>),
-    Diff(String, Result<git::Diff>),
+    GitDiff(u64, Result<git::FileDiff>),
+    EditorMarks(u64, Arc<git::EditorBaseline>, Vec<git::ChangeMark>),
     Files(Vec<PathBuf>),
     Search(u64, Result<Vec<search::Hit>>),
     Folder(Option<PathBuf>),
@@ -102,6 +104,29 @@ pub enum Dialog {
     },
     Link(String),
     DeleteSession(u64, String),
+    CodexInfo {
+        title: &'static str,
+        text: String,
+    },
+    CodexFeedback {
+        key: u64,
+        input: String,
+        classification: &'static str,
+        include_logs: bool,
+    },
+    CodexReview {
+        key: u64,
+        branch: Option<String>,
+    },
+    CodexRename {
+        key: u64,
+        name: String,
+    },
+    CodexGoal {
+        key: u64,
+        objective: String,
+        status: Option<String>,
+    },
 }
 
 pub struct Pending {
@@ -151,6 +176,22 @@ impl CodexAccount {
     }
 }
 
+pub struct GitDiffTab {
+    pub key: u64,
+    pub path: PathBuf,
+    pub staged: bool,
+    pub result: Option<Result<git::FileDiff, String>>,
+}
+
+pub struct EditorChanges {
+    pub path: PathBuf,
+    pub marks: Vec<git::ChangeMark>,
+    baseline: Option<Arc<git::EditorBaseline>>,
+    request: Option<(u64, (u64, u64))>,
+    edit_revision: u64,
+    due: Instant,
+}
+
 pub struct Ide {
     pub prefs: Preferences,
     pub config: Config,
@@ -161,11 +202,14 @@ pub struct Ide {
     pub sidebar: Sidebar,
     pub docs: Vec<Document>,
     pub selected: Option<usize>,
+    pub git_diffs: Vec<GitDiffTab>,
+    pub selected_diff: Option<usize>,
     pub tabs: Vec<Terminal>,
     pub term: usize,
     pub focus_terminal: bool,
     pub git: git::Status,
     pub git_running: bool,
+    pub editor_changes: Option<EditorChanges>,
     pub commit: String,
     pub agent: String,
     pub conversations: Vec<Conversation>,
@@ -185,6 +229,7 @@ pub struct Ide {
     pub metrics: Option<(Instant, diagnostics::Metrics, f64)>,
     pub focus_dialog: bool,
     pub focus_prompt: bool,
+    pub open_model_picker: Option<u64>,
     pub manager: AgentManager,
     pub agent_operation: Option<AgentOperation>,
     pub agent_setup_error: Option<String>,
@@ -206,6 +251,7 @@ pub struct Ide {
     pending_refresh: bool,
     refresh_running: bool,
     git_refresh_running: bool,
+    git_revision: u64,
     save_due: Option<Instant>,
     metrics_running: bool,
     auth_reconnect: Vec<(u64, Instant)>,
@@ -253,6 +299,8 @@ impl Ide {
             sidebar: Sidebar::Files,
             docs: Vec::new(),
             selected: None,
+            git_diffs: Vec::new(),
+            selected_diff: None,
             tabs: Vec::new(),
             term: 0,
             focus_terminal: false,
@@ -277,6 +325,7 @@ impl Ide {
             metrics: None,
             focus_dialog: false,
             focus_prompt: false,
+            open_model_picker: None,
             manager,
             agent_operation: None,
             agent_setup_error: None,
@@ -298,6 +347,8 @@ impl Ide {
             pending_refresh: false,
             refresh_running: false,
             git_refresh_running: false,
+            git_revision: 0,
+            editor_changes: None,
             save_due: None,
             metrics_running: false,
             auth_reconnect: Vec::new(),
@@ -442,13 +493,17 @@ impl Ide {
         self.auth_reconnect.clear();
         self.thread = None;
         self.new_draft = Draft::default();
+        self.open_model_picker = None;
         self.questions.clear();
         for doc in &self.docs {
             doc.forget_widget(&self.ctx);
         }
         self.docs.clear();
         self.selected = None;
+        self.git_diffs.clear();
+        self.selected_diff = None;
         self.git = git::Status::default();
+        self.editor_changes = None;
         self.git_running = false;
         self.git_refresh_running = false;
         self.refresh_running = false;
@@ -550,13 +605,18 @@ impl Ide {
                 self.docs.len() - 1
             }
         };
-        self.selected = Some(index);
+        self.select_doc(index);
         self.selected_path = Some(path);
         if let Some(line) = line {
             self.docs[index].goto_line(line);
         }
-        self.schedule_save();
         Ok(())
+    }
+
+    pub fn select_doc(&mut self, index: usize) {
+        self.selected = Some(index);
+        self.selected_diff = None;
+        self.schedule_save();
     }
 
     pub fn close_file(&mut self, index: usize, discard: bool) {
@@ -577,6 +637,9 @@ impl Ide {
             } else {
                 Some(selected.min(self.docs.len() - 1))
             };
+        }
+        if self.selected.is_none() && self.selected_diff.is_none() && !self.git_diffs.is_empty() {
+            self.selected_diff = Some(0);
         }
         self.schedule_save();
     }
@@ -726,6 +789,87 @@ impl Ide {
         self.ctx.request_repaint_after(Duration::from_millis(180));
     }
 
+    fn refresh_editor_marks(&mut self, now: Instant) {
+        let Some(doc) = self.selected.and_then(|index| self.docs.get(index)) else {
+            return;
+        };
+        let Some(workspace) = self.workspace.as_ref().filter(|_| self.git.repository) else {
+            return;
+        };
+        let Ok(relative) = workspace.relative(&doc.path) else {
+            return;
+        };
+        let state = self.editor_changes.get_or_insert_with(|| EditorChanges {
+            path: PathBuf::new(),
+            marks: Vec::new(),
+            baseline: None,
+            request: None,
+            edit_revision: doc.revision,
+            due: now,
+        });
+        if state.path != doc.path {
+            state.path.clone_from(&doc.path);
+            state.marks.clear();
+            state.baseline = None;
+            state.request = None;
+            state.edit_revision = doc.revision;
+            state.due = now;
+        }
+        if state.edit_revision != doc.revision {
+            state.edit_revision = doc.revision;
+            state.due = now + Duration::from_millis(160);
+        }
+        let stamp = (self.git_revision, doc.revision);
+        if state
+            .request
+            .is_some_and(|(_, requested)| requested == stamp)
+        {
+            return;
+        }
+        if now < state.due {
+            self.ctx.request_repaint_after(state.due - now);
+            return;
+        }
+        let baseline = state.baseline.clone();
+        let reload = state
+            .request
+            .is_none_or(|(_, (git_revision, _))| git_revision != self.git_revision);
+        let staged = self
+            .git
+            .changes
+            .iter()
+            .find(|change| change.path == doc.path)
+            .map(|change| change.index);
+        let path = relative.to_owned();
+        let root = workspace.root.clone();
+        let text = doc
+            .preview
+            .as_ref()
+            .map_or_else(|| doc.text.clone(), ToString::to_string);
+        self.serial += 1;
+        let id = self.serial;
+        state.request = Some((id, stamp));
+        if reload {
+            state.baseline = None;
+        }
+        self.job(
+            async move {
+                let baseline = match baseline.filter(|_| !reload) {
+                    Some(baseline) => baseline,
+                    None => Arc::new(git::EditorBaseline::load(&root, &path, staged).await),
+                };
+                let marks = tokio::task::spawn_blocking({
+                    let baseline = baseline.clone();
+                    move || baseline.marks(&text)
+                })
+                .await
+                .unwrap_or_default();
+                Task::EditorMarks(id, baseline, marks)
+            },
+            false,
+        );
+    }
+
     pub fn git_operation(&mut self, operation: git::Operation) {
         if self.git_running {
             return;
@@ -745,24 +889,75 @@ impl Ide {
         );
     }
 
-    pub fn git_diff(&self, path: PathBuf, staged: bool, untracked: bool) {
+    pub fn git_diff(&mut self, path: PathBuf, staged: bool, untracked: bool) {
         let Some(workspace) = self.workspace.clone() else {
             return;
         };
-        let name = format!(
-            "{} · {}",
-            label(&path),
-            if staged { "Staged" } else { "Working tree" }
-        );
+        let index = self
+            .git_diffs
+            .iter()
+            .position(|tab| tab.path == path && tab.staged == staged);
+        let index = match index {
+            Some(index) => {
+                self.select_diff(index);
+                if self.git_diffs[index].result.take().is_none() {
+                    return;
+                }
+                index
+            }
+            None => {
+                if self.git_diffs.len() >= MAX_TABS {
+                    self.fail("Close a diff tab before opening another");
+                    return;
+                }
+                let key = self.sequence();
+                let index = self.git_diffs.len();
+                self.git_diffs.push(GitDiffTab {
+                    key,
+                    path: path.clone(),
+                    staged,
+                    result: None,
+                });
+                self.select_diff(index);
+                index
+            }
+        };
+        let key = self.git_diffs[index].key;
         self.job(
             async move {
-                Task::Diff(
-                    name,
+                Task::GitDiff(
+                    key,
                     git::file_diff(&workspace, &path, staged, untracked).await,
                 )
             },
             false,
         );
+    }
+
+    pub fn select_diff(&mut self, index: usize) {
+        self.selected = None;
+        self.selected_diff = Some(index);
+        self.ctx.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
+    }
+
+    pub fn close_diff(&mut self, index: usize) {
+        self.git_diffs.remove(index);
+        if let Some(selected) = self.selected_diff {
+            self.selected_diff = if self.git_diffs.is_empty() {
+                None
+            } else if selected > index {
+                Some(selected - 1)
+            } else {
+                Some(selected.min(self.git_diffs.len() - 1))
+            };
+            if self.selected_diff.is_none() && !self.docs.is_empty() {
+                self.select_doc(self.docs.len() - 1);
+            }
+        }
     }
 
     pub fn new_terminal(&mut self) -> Result<()> {
@@ -963,6 +1158,9 @@ impl Ide {
         }
         let key = self.sequence();
         let mut conversation = Conversation::new(key, profile.clone(), entry.as_ref());
+        if entry.is_none() && profile == "codex" {
+            conversation.draft.ide_context = self.new_draft.ide_context;
+        }
         if send_draft {
             conversation.draft = std::mem::take(&mut self.new_draft);
             conversation.send_when_ready = true;
@@ -1386,23 +1584,157 @@ impl Ide {
 
     pub fn submit(&mut self, key: u64) -> Result<()> {
         let index = self.thread_index(key).context("Choose a conversation")?;
-        let thread = &mut self.conversations[index];
-        if !thread.ready || thread.busy {
+        let thread = &self.conversations[index];
+        let during_turn = thread.native_codex
+            && slash_command(&thread.draft.prompt)
+                .is_some_and(|(command, _)| allowed_during_turn(command));
+        if !thread.ready || (thread.busy && !during_turn) {
             bail!("Wait until the agent is ready");
         }
+        if self.conversations[index].native_codex
+            && let Some((command, argument)) =
+                slash_command(&self.conversations[index].draft.prompt)
+        {
+            if matches!(command, "model" | "reasoning") && argument.is_empty() {
+                self.conversations[index].draft.prompt.clear();
+                self.open_model_picker = Some(key);
+                return Ok(());
+            }
+            if command == "review" && argument.is_empty() {
+                self.conversations[index].draft.prompt.clear();
+                self.show_dialog(Dialog::CodexReview { key, branch: None });
+                return Ok(());
+            }
+            if command == "rename" && argument.is_empty() {
+                let name = self.conversations[index].title.clone();
+                self.conversations[index].draft.prompt.clear();
+                self.show_dialog(Dialog::CodexRename { key, name });
+                return Ok(());
+            }
+            if command == "fork" && self.conversations.len() >= MAX_THREADS {
+                bail!("Close a conversation tab before branching this chat");
+            }
+            if command == "feedback" {
+                anyhow::ensure!(
+                    argument.chars().count() <= 2000,
+                    "Feedback is limited to 2,000 characters"
+                );
+                let input = argument.to_owned();
+                self.conversations[index].draft.prompt.clear();
+                self.show_dialog(Dialog::CodexFeedback {
+                    key,
+                    input,
+                    classification: "other",
+                    include_logs: false,
+                });
+                return Ok(());
+            }
+        }
+        let thread = &self.conversations[index];
         validate_prompt(&thread.draft.prompt)?;
-        self.manager.send(
-            key,
-            Command::Prompt {
-                text: thread.draft.prompt.trim().into(),
-                attachments: thread.draft.attachments.clone(),
-            },
-        )?;
+        let sends_attachments = !thread.native_codex
+            || slash_command(&thread.draft.prompt).is_none_or(|(command, argument)| {
+                command == "init"
+                    || (command == "plan"
+                        && !matches!(argument.to_ascii_lowercase().as_str(), "" | "on" | "off"))
+            });
+        let mut attachments = if sends_attachments {
+            thread.draft.attachments.clone()
+        } else {
+            Vec::new()
+        };
+        if sends_attachments
+            && thread.native_codex
+            && thread.draft.ide_context
+            && let Some(context) = self.codex_editor_context()
+        {
+            attachments.push(context);
+        }
+        let text = thread.draft.prompt.trim().into();
+        let command = if during_turn {
+            Command::CodexCommand(text)
+        } else {
+            Command::Prompt { text, attachments }
+        };
+        self.manager.send(key, command)?;
+        let thread = &mut self.conversations[index];
         thread.draft.prompt.clear();
-        thread.draft.attachments.clear();
+        if sends_attachments {
+            thread.draft.attachments.clear();
+        }
         thread.busy = true;
         thread.error = None;
         Ok(())
+    }
+
+    pub fn run_codex_command(&mut self, key: u64, text: String) -> Result<()> {
+        let index = self.thread_index(key).context("Conversation was closed")?;
+        let thread = &mut self.conversations[index];
+        let during_turn =
+            slash_command(&text).is_some_and(|(command, _)| allowed_during_turn(command));
+        anyhow::ensure!(
+            thread.native_codex && thread.ready && (!thread.busy || during_turn),
+            "Wait until Codex is ready"
+        );
+        validate_prompt(&text)?;
+        let command = if during_turn {
+            Command::CodexCommand(text)
+        } else {
+            Command::Prompt {
+                text,
+                attachments: Vec::new(),
+            }
+        };
+        self.manager.send(key, command)?;
+        thread.error = None;
+        thread.busy = true;
+        Ok(())
+    }
+
+    fn codex_editor_context(&self) -> Option<Attachment> {
+        use std::fmt::Write as _;
+
+        let workspace = self.workspace.as_ref()?;
+        let mut text = String::new();
+        for (index, doc) in self.docs.iter().enumerate() {
+            if workspace.agent_path(&doc.path, false).is_err() {
+                continue;
+            }
+            let Ok(path) = workspace.relative(&doc.path) else {
+                continue;
+            };
+            let marker = if self.selected == Some(index) {
+                "Active file"
+            } else {
+                "Open file"
+            };
+            let start = text.len();
+            let _ = writeln!(text, "{marker} · {}", path.display());
+            if text.len() > ATTACH_LIMIT {
+                text.truncate(start);
+                break;
+            }
+        }
+        if text.is_empty() {
+            return None;
+        }
+        if let Some(doc) = self.selected.and_then(|index| self.docs.get(index))
+            && workspace.agent_path(&doc.path, false).is_ok()
+            && let Some(selection) = doc.selected()
+        {
+            const HEADING: &str = "\nEditor selection:\n";
+            let remaining = ATTACH_LIMIT.saturating_sub(text.len() + HEADING.len());
+            let end = selection.floor_char_boundary(remaining.min(selection.len()));
+            if end > 0 {
+                text.push_str(HEADING);
+                text.push_str(&selection[..end]);
+            }
+        }
+        Some(Attachment::Text {
+            label: "IDE context".into(),
+            path: None,
+            text,
+        })
     }
 
     fn cache_thread(&mut self, index: usize) {
@@ -1538,6 +1870,39 @@ impl Ide {
             }
         }
         match event {
+            Event::Notice(text) => self.status = text,
+            Event::CodexGoal { objective, status } => {
+                self.conversations[index].busy = self.conversations[index].transcript.active;
+                if self.thread == Some(key) && self.dialog.is_none() {
+                    self.show_dialog(Dialog::CodexGoal {
+                        key,
+                        objective,
+                        status,
+                    });
+                }
+            }
+            Event::CodexCommandFinished { title, text } => {
+                self.conversations[index].busy = self.conversations[index].transcript.active;
+                if let Some(title) = title {
+                    if self.thread == Some(key) && self.dialog.is_none() {
+                        self.show_dialog(Dialog::CodexInfo { title, text });
+                    }
+                } else {
+                    self.status = text;
+                }
+            }
+            Event::CodexFork(entry) => {
+                self.history.push_front(entry.clone());
+                self.trim_history();
+                self.schedule_save();
+                if self.thread == Some(key) {
+                    let result = self.new_conversation(Some(entry));
+                    if result.is_ok() {
+                        self.focus_prompt = true;
+                    }
+                    self.report(result);
+                }
+            }
             Event::OpenLogin(url) => {
                 if self.trusted() && self.conversations[index].signing_in {
                     self.open_browser(url);
@@ -1676,7 +2041,10 @@ impl Ide {
             Task::Git(status) => {
                 self.git_refresh_running = false;
                 match status {
-                    Ok(status) => self.git = status,
+                    Ok(status) => {
+                        self.git = status;
+                        self.git_revision = self.git_revision.wrapping_add(1);
+                    }
                     Err(error) => self.fail(error),
                 }
             }
@@ -1695,10 +2063,27 @@ impl Ide {
                     Err(error) => self.fail(error),
                 }
             }
-            Task::Diff(title, result) => match result {
-                Ok(lines) => self.show_dialog(Dialog::Diff { title, lines }),
-                Err(error) => self.fail(error),
-            },
+            Task::GitDiff(key, result) => {
+                if let Some(tab) = self.git_diffs.iter_mut().find(|tab| tab.key == key) {
+                    tab.result = Some(result.map_err(|error| error.to_string()));
+                }
+            }
+            Task::EditorMarks(id, baseline, marks) => {
+                if let Some(state) = &mut self.editor_changes
+                    && let Some((request, (git_revision, edit_revision))) = state.request
+                    && request == id
+                    && git_revision == self.git_revision
+                {
+                    state.baseline = Some(baseline);
+                    if self
+                        .docs
+                        .iter()
+                        .any(|doc| doc.path == state.path && doc.revision == edit_revision)
+                    {
+                        state.marks = marks;
+                    }
+                }
+            }
             Task::Files(files) => self.files = Some(files),
             Task::Search(id, result) => {
                 if id == self.search_id {
@@ -1891,6 +2276,7 @@ impl Ide {
             let root = workspace.root.clone();
             self.job(async move { Task::Git(git::status(&root).await) }, false);
         }
+        self.refresh_editor_marks(now);
         if self.save_due.is_some_and(|when| now >= when) {
             self.save_due = None;
             if let Err(error) = self.persisted() {

@@ -3,6 +3,7 @@ use crate::{
     agents::{
         backend::{Attachment, Command},
         changes::TurnChanges,
+        codex::{SLASH_COMMANDS, allowed_during_turn, slash_command},
         events::{HistoryItem, Message, MessagePhase, Role, Setting},
         session::{Conversation, NEW_CONVERSATION},
     },
@@ -37,6 +38,60 @@ enum Action {
 
 const MESSAGE_ACTION_HEIGHT: f32 = 26.0;
 
+fn slash_prefix<'a>(query: &egui::CompletionQuery<'a>) -> Option<&'a str> {
+    (query.is_at_start() && query.word == query.text)
+        .then(|| query.word.strip_prefix('/'))
+        .flatten()
+}
+
+fn slash_suggestion(name: &str, description: &str) -> egui::Suggestion {
+    egui::Suggestion::new(format!("/{name} "))
+        .content(format!("/{name}"))
+        .description(description.to_owned())
+}
+
+fn native_commands(
+    query: &egui::CompletionQuery<'_>,
+    settings: &[Setting],
+    busy: bool,
+) -> Vec<egui::Suggestion> {
+    if let Some(prefix) = slash_prefix(query) {
+        let prefix = prefix.to_ascii_lowercase();
+        return SLASH_COMMANDS
+            .iter()
+            .filter(|(name, _)| name.starts_with(&prefix) && (!busy || allowed_during_turn(name)))
+            .map(|(name, description)| slash_suggestion(name, description))
+            .collect();
+    }
+    if busy {
+        return Vec::new();
+    }
+    let Some((command, argument)) = query.text.split_once(char::is_whitespace) else {
+        return Vec::new();
+    };
+    if argument.trim_start() != query.word {
+        return Vec::new();
+    }
+    let setting = match command.to_ascii_lowercase().as_str() {
+        "/model" => "model",
+        "/reasoning" => "thought_level",
+        _ => return Vec::new(),
+    };
+    let prefix = query.word.to_ascii_lowercase();
+    settings
+        .iter()
+        .find(|item| item.id == setting)
+        .into_iter()
+        .flat_map(|item| &item.choices)
+        .filter_map(|choice| {
+            let value = choice.value.as_str()?;
+            (value.to_ascii_lowercase().starts_with(&prefix)
+                || choice.label.to_ascii_lowercase().starts_with(&prefix))
+            .then(|| egui::Suggestion::new(format!("{value} ")).content(choice.label.clone()))
+        })
+        .collect()
+}
+
 enum MessageIcon {
     Copy,
     Reasoning,
@@ -45,6 +100,7 @@ enum MessageIcon {
 impl Ide {
     pub fn assistant_panel(&mut self, ui: &mut Ui) {
         let mut start = false;
+        let mut native = false;
         let mut needs_codex_account = false;
         ui.horizontal(|ui| {
             let name = self
@@ -74,7 +130,7 @@ impl Ide {
                     .find(|thread| thread.profile == self.agent)
                     .map(|thread| thread.key);
             }
-            let native = self.codex_native();
+            native = self.codex_native();
             needs_codex_account = native && !matches!(self.codex_account, CodexAccount::Ready);
             if needs_codex_account {
                 return;
@@ -161,7 +217,7 @@ impl Ide {
         let key = self.thread;
         let index = key.and_then(|key| self.thread_index(key));
         let mut action = if index.is_some() || self.assistant_setup(ui) {
-            self.composer(ui, index)
+            self.composer(ui, index, native)
         } else {
             None
         };
@@ -180,7 +236,7 @@ impl Ide {
         }
     }
 
-    fn composer(&mut self, ui: &mut Ui, index: Option<usize>) -> Option<Action> {
+    fn composer(&mut self, ui: &mut Ui, index: Option<usize>, native: bool) -> Option<Action> {
         let trusted = self.trusted();
         let workspace = self.workspace.as_ref().map(|workspace| &workspace.root);
         let files = self.files.as_deref().unwrap_or_default();
@@ -192,7 +248,12 @@ impl Ide {
             .and_then(|doc| doc.selection.as_ref())
             .is_some_and(|range| !range.is_empty());
         let key = self.thread;
+        let open_model_picker = key.is_some() && self.open_model_picker == key;
+        if open_model_picker {
+            self.open_model_picker = None;
+        }
         let thread = index.map(|index| &mut self.conversations[index]);
+        let native = thread.as_ref().map_or(native, |thread| thread.native_codex);
         let ready = thread.as_ref().is_none_or(|thread| thread.ready);
         let online = thread.as_ref().is_none_or(|thread| thread.online);
         let busy = thread.as_ref().is_some_and(|thread| thread.busy);
@@ -243,27 +304,53 @@ impl Ide {
                         draft.attachments.remove(index);
                     }
                 }
-                let response = ui.add_enabled(
-                    !queued,
-                    TextEdit::multiline(&mut draft.prompt)
+                let id = ui.make_persistent_id(("agent-prompt", &self.agent));
+                let completing_with_tab = ui.input(|input| {
+                    input.key_pressed(Key::Tab) && input.modifiers.is_none()
+                });
+                let completion = ui.add_enabled_ui(!queued, |ui| {
+                    let prompt = TextEdit::multiline(&mut draft.prompt)
                         .desired_width(f32::INFINITY)
                         .desired_rows(3)
                         .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                         .char_limit(48 * 1024)
-                        .hint_text("Ask the agent…  @file or /command"),
-                );
+                        .hint_text("Ask the agent…  @file or /command");
+                    egui::CompletionPopup::new(id).max_height(250.0).show(ui, prompt, |query| {
+                        if queued {
+                            return Vec::new();
+                        }
+                        if native {
+                            return native_commands(query, settings, busy);
+                        }
+                        if !busy && let Some(prefix) = slash_prefix(query) {
+                            return slash.iter()
+                                .filter(|(name, _)| name.starts_with(prefix))
+                                .map(|(name, description)| slash_suggestion(name, description))
+                                .collect();
+                        }
+                        Vec::new()
+                    })
+                }).inner;
+                let response = completion.text_edit.response;
                 if focus && !queued {
                     response.request_focus();
                 }
-                let send_enabled = ready && !busy && !queued && !draft.prompt.trim().is_empty();
-                if response.has_focus() && ui.input_mut(|input| {
+                let text = draft.prompt.trim();
+                let during_turn = native && slash_command(text).is_some_and(|(command, _)| allowed_during_turn(command));
+                let send_enabled = ready && (!busy || during_turn) && !queued
+                    && !text.is_empty() && (text != "/" || (!native && slash.is_empty()));
+                let accepted_command = native && !completing_with_tab
+                    && completion.accepted.is_some() && slash_command(text).is_some();
+                let enter = response.has_focus() && ui.input_mut(|input| {
                     let count = input.events.len();
                     input.events.retain(|event| !matches!(event,
                         egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
                             if modifiers.is_none() || modifiers.matches_exact(Modifiers::COMMAND)
                     ));
                     count != input.events.len()
-                }) && send_enabled {
+                });
+                if send_enabled && (accepted_command
+                    || (enter && !completion.is_open && completion.accepted.is_none())) {
                     action = Some(Action::Send);
                 }
                 if !queued && let Some(query) = draft
@@ -293,27 +380,6 @@ impl Ide {
                             }
                         });
                     }
-                } else if !queued && draft.prompt.starts_with('/')
-                    && !draft.prompt.contains(char::is_whitespace)
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        for (name, description) in slash.iter()
-                            .filter(|(name, _)| {
-                                name.starts_with(draft.prompt.trim_start_matches('/'))
-                            })
-                            .take(5)
-                        {
-                            if ui
-                                .small_button(format!("/{name}"))
-                                .on_hover_text(description)
-                                .clicked()
-                            {
-                                draft.prompt = format!("/{name} ");
-                                response.request_focus();
-                                break;
-                            }
-                        }
-                    });
                 }
                 let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
                 ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
@@ -338,18 +404,19 @@ impl Ide {
                     }
 
                     if ready && let Some(key) = key {
-                        let is_model_setting = |setting: &Setting| {
-                            matches!(setting.category.as_str(), "model" | "thought_level")
-                        };
-                        for setting in settings.iter().rev()
-                            .filter(|setting| is_model_setting(setting))
-                            .chain(settings.iter().rev().filter(|setting| !is_model_setting(setting)))
-                        {
+                        if native && let Some(setting_action) = model_picker(ui, settings, !busy, open_model_picker) {
+                            action = Some(setting_action);
+                        }
+                        for setting in settings.iter().rev().filter(|setting| {
+                            !native || (!matches!(setting.category.as_str(), "model" | "thought_level")
+                                && !matches!(setting.id.as_str(), "fast" | "plan"))
+                        }) {
                             if let Some(setting_action) = setting_picker(ui, key, setting, !busy) {
                                 action = Some(setting_action);
                             }
                         }
                     }
+
 
                     ui.add_enabled_ui(!queued, |ui| { ui.menu_button("+", |ui| {
                         if ui.add_enabled(editor_active, Button::new("Active file")).clicked() {
@@ -379,10 +446,7 @@ impl Ide {
     fn apply_assistant_action(&mut self, key: Option<u64>, action: Action) {
         match (key, action) {
             (_, Action::Send) => {
-                let result = match key {
-                    Some(key) => self.submit(key),
-                    None => self.send_new_conversation(),
-                };
+                let result = self.send_from_composer(key);
                 if result.is_ok() {
                     self.focus_prompt = true;
                 }
@@ -435,6 +499,37 @@ impl Ide {
                 self.show_dialog(Dialog::TurnDiff { key, turn, file })
             }
             (None, _) => {}
+        }
+    }
+
+    fn send_from_composer(&mut self, key: Option<u64>) -> anyhow::Result<()> {
+        let native = key.and_then(|key| self.thread_index(key)).map_or_else(
+            || self.codex_native(),
+            |index| self.conversations[index].native_codex,
+        );
+        if native
+            && let Some(("ide-context", argument)) = slash_command(&self.draft_mut(key)?.prompt)
+        {
+            let enabled = match argument.to_ascii_lowercase().as_str() {
+                "" => !self.draft_mut(key)?.ide_context,
+                "on" => true,
+                "off" => false,
+                _ => anyhow::bail!("Usage is /ide-context, /ide-context on, or /ide-context off"),
+            };
+            let draft = self.draft_mut(key)?;
+            draft.ide_context = enabled;
+            draft.prompt.clear();
+            self.status = if enabled {
+                "IDE context on"
+            } else {
+                "IDE context off"
+            }
+            .into();
+            return Ok(());
+        }
+        match key {
+            Some(key) => self.submit(key),
+            None => self.send_new_conversation(),
         }
     }
 
@@ -644,6 +739,22 @@ fn conversation_panel(
     action: &mut Option<Action>,
 ) {
     let key = thread.key;
+    if thread.native_codex {
+        let plan = thread
+            .settings
+            .iter()
+            .any(|setting| setting.id == "plan" && setting.current == true);
+        if plan || thread.draft.ide_context {
+            ui.horizontal_wrapped(|ui| {
+                if plan {
+                    ui.weak("Plan mode");
+                }
+                if thread.draft.ide_context {
+                    ui.weak("IDE context on");
+                }
+            });
+        }
+    }
     if let Some(error) = &thread.error {
         let color = if thread.auth_required {
             ui.visuals().warn_fg_color
@@ -1223,6 +1334,108 @@ fn render_activity<'a>(
     }
 }
 
+fn setting_label(setting: &Setting) -> &str {
+    setting
+        .choices
+        .iter()
+        .find(|choice| choice.value == setting.current)
+        .map_or(setting.label.as_str(), |choice| choice.label.as_str())
+}
+
+fn model_picker(ui: &mut Ui, settings: &[Setting], enabled: bool, open: bool) -> Option<Action> {
+    let find = |category| settings.iter().find(|setting| setting.category == category);
+    let model = find("model");
+    let effort = find("thought_level");
+    let fast = settings.iter().find(|setting| setting.id == "fast");
+    if model.is_none() && effort.is_none() && fast.is_none() {
+        return None;
+    }
+    let label = match (model, effort) {
+        (Some(model), Some(effort)) => {
+            format!("{} · {}", setting_label(model), setting_label(effort))
+        }
+        (Some(setting), None) | (None, Some(setting)) => setting_label(setting).to_owned(),
+        _ => "Model".into(),
+    };
+    let fast_enabled = fast.is_some_and(|setting| setting.current == true);
+    let label = if fast_enabled {
+        format!("{label} · Fast")
+    } else {
+        label
+    };
+    if ui.available_size_before_wrap().x < 175.0 {
+        ui.end_row();
+    }
+    let trigger = ui
+        .add_enabled(enabled, Button::new(&label).truncate())
+        .on_hover_text("Model, reasoning effort, and speed");
+    let popup = egui::Popup::menu(&trigger)
+        .align(egui::RectAlign::TOP_END)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(235.0);
+    let id = egui::Popup::default_response_id(&trigger);
+    if !enabled {
+        egui::Popup::close_id(ui.ctx(), id);
+        return None;
+    }
+    if open {
+        egui::Popup::open_id(ui.ctx(), id);
+    }
+    popup
+        .show(|ui| {
+            let mut action = None;
+            if let Some(model) = model {
+                ui.weak("Model");
+                ScrollArea::vertical().max_height(165.0).show(ui, |ui| {
+                    for choice in &model.choices {
+                        if ui
+                            .add(
+                                Button::selectable(choice.value == model.current, &choice.label)
+                                    .truncate(),
+                            )
+                            .on_hover_text(&choice.description)
+                            .clicked()
+                        {
+                            action = Some(Action::Setting(model.id.clone(), choice.value.clone()));
+                        }
+                    }
+                });
+            }
+            if let Some(effort) = effort {
+                if model.is_some() {
+                    ui.separator();
+                }
+                ui.weak("Reasoning effort");
+                ui.horizontal_wrapped(|ui| {
+                    for choice in &effort.choices {
+                        if ui
+                            .selectable_label(choice.value == effort.current, &choice.label)
+                            .on_hover_text(&choice.description)
+                            .clicked()
+                        {
+                            action = Some(Action::Setting(effort.id.clone(), choice.value.clone()));
+                        }
+                    }
+                });
+            }
+            if let Some(fast) = fast {
+                ui.separator();
+                if ui
+                    .selectable_label(fast_enabled, &fast.label)
+                    .on_hover_text(&fast.description)
+                    .clicked()
+                {
+                    action = Some(Action::Setting(
+                        fast.id.clone(),
+                        serde_json::json!(!fast_enabled),
+                    ));
+                }
+            }
+            action
+        })
+        .and_then(|response| response.inner)
+}
+
 fn setting_picker(ui: &mut Ui, key: u64, setting: &Setting, enabled: bool) -> Option<Action> {
     let width = match setting.category.as_str() {
         "model" => 94.0,
@@ -1232,11 +1445,7 @@ fn setting_picker(ui: &mut Ui, key: u64, setting: &Setting, enabled: bool) -> Op
     if ui.available_size_before_wrap().x < width {
         ui.end_row();
     }
-    let label = setting
-        .choices
-        .iter()
-        .find(|choice| choice.value == setting.current)
-        .map_or(setting.label.as_str(), |choice| choice.label.as_str());
+    let label = setting_label(setting);
     ui.add_enabled_ui(enabled, |ui| {
         let picker = egui::ComboBox::from_id_salt((key, &setting.id))
             .selected_text(label)

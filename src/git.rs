@@ -1,8 +1,12 @@
-use crate::{process, workspace::Workspace};
+use crate::{
+    process,
+    workspace::{TEXT_LIMIT, Workspace},
+};
 use anyhow::{Result, bail};
-use similar::{ChangeTag, TextDiff};
+use similar::{ChangeTag, DiffOp, DiffTag, TextDiff};
 use std::{
     ffi::OsString,
+    ops::Range,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -34,6 +38,254 @@ pub struct Status {
 }
 
 pub type Diff = Vec<(ChangeTag, String)>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+pub struct ChangeMark {
+    pub rows: Range<usize>,
+    pub kind: ChangeKind,
+    pub staged: bool,
+}
+
+pub struct EditorBaseline {
+    index: Option<String>,
+    head: Option<String>,
+}
+
+impl EditorBaseline {
+    pub async fn load(root: &Path, relative: &Path, staged: Option<char>) -> Self {
+        let index = revision_text(root, ":./", relative).await;
+        let head = match (index.is_some(), staged) {
+            (true, Some('A')) => Some(String::new()),
+            (true, Some('M' | 'T')) => revision_text(root, "HEAD:./", relative).await,
+            _ => None,
+        };
+        Self { index, head }
+    }
+
+    pub fn marks(&self, text: &str) -> Vec<ChangeMark> {
+        let Some(index) = &self.index else {
+            return Vec::new();
+        };
+        if index == text && self.head.is_none() {
+            return Vec::new();
+        }
+        let diff = line_diff(index, text);
+        let mut marks: Vec<_> = diff
+            .ops()
+            .iter()
+            .filter_map(|op| change_mark(op, false))
+            .collect();
+        if let Some(head) = &self.head {
+            let staged_diff = line_diff(head, index);
+            let staged: Vec<_> = staged_diff
+                .ops()
+                .iter()
+                .filter_map(|op| change_mark(op, true))
+                .collect();
+            // Project staged changes through unchanged index lines. Working edits take precedence.
+            for op in diff.ops().iter().filter(|op| op.tag() == DiffTag::Equal) {
+                let old = op.old_range();
+                let new = op.new_range();
+                let first = staged.partition_point(|mark| {
+                    mark.rows.end < old.start
+                        || (mark.rows.end == old.start && !mark.rows.is_empty())
+                });
+                for mark in staged[first..]
+                    .iter()
+                    .take_while(|mark| mark.rows.start <= old.end)
+                {
+                    let start = mark.rows.start.max(old.start);
+                    let end = mark.rows.end.min(old.end);
+                    if start < end
+                        || (mark.rows.is_empty()
+                            && (start < old.end || old.end == diff.old_slices().len()))
+                    {
+                        marks.push(ChangeMark {
+                            rows: (new.start + start - old.start)..(new.start + end - old.start),
+                            kind: mark.kind,
+                            staged: true,
+                        });
+                    }
+                }
+            }
+            // An entirely deleted staged file with an empty buffer has no equal lines to project.
+            if index.is_empty() && text.is_empty() {
+                marks.extend(staged);
+            }
+        }
+        marks.sort_by_key(|mark| (mark.rows.start, mark.rows.end));
+        marks
+    }
+}
+
+async fn revision_text(root: &Path, prefix: &str, relative: &Path) -> Option<String> {
+    let mut spec = OsString::from(prefix);
+    spec.push(relative);
+    let args = ["cat-file".into(), "blob".into(), spec];
+    let text = String::from_utf8(run(root, &args, TEXT_LIMIT, 5).await.ok()?).ok()?;
+    (!text.contains('\0')).then_some(text)
+}
+
+fn change_mark(op: &DiffOp, staged: bool) -> Option<ChangeMark> {
+    let kind = match op.tag() {
+        DiffTag::Equal => return None,
+        DiffTag::Insert => ChangeKind::Added,
+        DiffTag::Replace => ChangeKind::Modified,
+        DiffTag::Delete => ChangeKind::Deleted,
+    };
+    Some(ChangeMark {
+        rows: op.new_range(),
+        kind,
+        staged,
+    })
+}
+
+const DIFF_LINE_LIMIT: usize = 5000;
+
+pub struct FileDiff {
+    pub patch: Diff,
+    pub rows: Vec<DiffRow>,
+    pub marks: Vec<ChangeMark>,
+    pub context_limited: bool,
+    pub truncated: bool,
+    pub max_columns: usize,
+}
+
+#[derive(Default)]
+pub struct DiffRow {
+    pub before: Option<DiffLine>,
+    pub after: Option<DiffLine>,
+}
+
+#[derive(Clone, Copy)]
+pub struct DiffLine {
+    pub number: usize,
+    pub patch_index: usize,
+}
+
+impl FileDiff {
+    fn marks(patch: &Diff, rows: &[DiffRow]) -> Vec<ChangeMark> {
+        let mut marks = Vec::new();
+        for (kind, tag) in [
+            (ChangeKind::Deleted, ChangeTag::Delete),
+            (ChangeKind::Added, ChangeTag::Insert),
+        ] {
+            let lines = rows.iter().map(|row| match kind {
+                ChangeKind::Deleted => row.before,
+                _ => row.after,
+            });
+            let mut start = None;
+            for (index, line) in lines.chain(std::iter::once(None)).enumerate() {
+                if line.is_some_and(|line| patch[line.patch_index].0 == tag) {
+                    start.get_or_insert(index);
+                } else if let Some(start) = start.take() {
+                    marks.push(ChangeMark {
+                        rows: start..index,
+                        kind,
+                        staged: false,
+                    });
+                }
+            }
+        }
+        marks
+    }
+
+    fn from_patch(text: &str, context_limited: bool) -> Self {
+        let mut lines = text.lines();
+        let patch: Diff = lines
+            .by_ref()
+            .take(DIFF_LINE_LIMIT)
+            .map(patch_line)
+            .collect();
+        let truncated = lines.next().is_some();
+        let mut rows = Vec::new();
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        let mut numbers = None;
+        for (index, (_, line)) in patch.iter().enumerate() {
+            if let Some(header) = line.strip_prefix("@@ ") {
+                align_changes(&mut rows, &mut removed, &mut added);
+                numbers = hunk_numbers(header);
+                if numbers.is_some_and(|(before, after)| before > 1 || after > 1)
+                    || !rows.is_empty()
+                {
+                    rows.push(DiffRow::default());
+                }
+                continue;
+            }
+            let Some((before, after)) = &mut numbers else {
+                continue;
+            };
+            let line_at = |number: &mut usize| {
+                let line = DiffLine {
+                    number: *number,
+                    patch_index: index,
+                };
+                *number += 1;
+                line
+            };
+            match line.as_bytes().first() {
+                Some(b'-') => removed.push(line_at(before)),
+                Some(b'+') => added.push(line_at(after)),
+                Some(b' ') => {
+                    align_changes(&mut rows, &mut removed, &mut added);
+                    rows.push(DiffRow {
+                        before: Some(line_at(before)),
+                        after: Some(line_at(after)),
+                    });
+                }
+                _ => {}
+            }
+        }
+        align_changes(&mut rows, &mut removed, &mut added);
+        let max_columns = rows
+            .iter()
+            .flat_map(|row| [row.before, row.after])
+            .flatten()
+            .map(|line| {
+                patch[line.patch_index].1[1..]
+                    .chars()
+                    .map(|character| match character {
+                        '\t' => 4,
+                        character if character.is_ascii() => 1,
+                        _ => 2,
+                    })
+                    .sum()
+            })
+            .max()
+            .unwrap_or(0);
+        Self {
+            marks: Self::marks(&patch, &rows),
+            patch,
+            rows,
+            context_limited,
+            truncated,
+            max_columns,
+        }
+    }
+}
+
+fn hunk_numbers(header: &str) -> Option<(usize, usize)> {
+    let mut parts = header.split_ascii_whitespace();
+    let start = |part: &str, sign| part.strip_prefix(sign)?.split(',').next()?.parse().ok();
+    Some((start(parts.next()?, '-')?, start(parts.next()?, '+')?))
+}
+
+fn align_changes(rows: &mut Vec<DiffRow>, removed: &mut Vec<DiffLine>, added: &mut Vec<DiffLine>) {
+    let count = removed.len().max(added.len());
+    let mut before = removed.drain(..);
+    let mut after = added.drain(..);
+    rows.extend((0..count).map(|_| DiffRow {
+        before: before.next(),
+        after: after.next(),
+    }));
+}
 
 fn command(root: &Path) -> Command {
     let mut command = Command::new("git");
@@ -229,10 +481,12 @@ pub async fn file_diff(
     path: &Path,
     staged: bool,
     untracked: bool,
-) -> Result<Diff> {
+) -> Result<FileDiff> {
     let rel = workspace.relative(path)?;
     if untracked {
-        return Ok(text_diff("", &workspace.read(path, 256 * 1024)?));
+        let text = workspace.read(path, 256 * 1024)?;
+        let patch = unified_diff("", &text);
+        return Ok(FileDiff::from_patch(&patch, false));
     }
     let mut args: Vec<OsString> = [
         "diff",
@@ -248,45 +502,126 @@ pub async fn file_diff(
     if staged {
         args.push("--cached".into());
     }
-    args.extend([OsString::from("--"), rel.into()]);
+    args.extend([
+        OsString::from("--unified=5000"),
+        OsString::from("--"),
+        rel.into(),
+    ]);
+    match run(&workspace.root, &args, 512 * 1024, 10).await {
+        Ok(output) => {
+            let patch = String::from_utf8_lossy(&output);
+            if patch.lines().take(DIFF_LINE_LIMIT + 1).count() <= DIFF_LINE_LIMIT {
+                return Ok(FileDiff::from_patch(&patch, false));
+            }
+        }
+        Err(error) if error.to_string().starts_with("Command output exceeds ") => {}
+        Err(error) => return Err(error),
+    }
+    let context = args.len() - 3;
+    args[context] = "--unified=3".into();
     let output = run(&workspace.root, &args, 512 * 1024, 10).await?;
-    Ok(String::from_utf8_lossy(&output)
-        .lines()
-        .take(5000)
-        .map(|line| {
-            let tag = match line.as_bytes().first() {
-                Some(b'+') => ChangeTag::Insert,
-                Some(b'-') => ChangeTag::Delete,
-                _ => ChangeTag::Equal,
-            };
-            (tag, line.to_owned())
-        })
-        .collect())
+    Ok(FileDiff::from_patch(
+        &String::from_utf8_lossy(&output),
+        true,
+    ))
 }
 
 pub fn text_diff(before: &str, after: &str) -> Diff {
-    TextDiff::configure()
-        .timeout(Duration::from_millis(120))
-        .diff_lines(before, after)
+    unified_diff(before, after)
+        .lines()
+        .take(DIFF_LINE_LIMIT)
+        .map(patch_line)
+        .collect()
+}
+
+fn unified_diff(before: &str, after: &str) -> String {
+    line_diff(before, after)
         .unified_diff()
         .context_radius(3)
         .to_string()
-        .lines()
-        .take(5000)
-        .map(|line| {
-            let tag = match line.as_bytes().first() {
-                Some(b'+') => ChangeTag::Insert,
-                Some(b'-') => ChangeTag::Delete,
-                _ => ChangeTag::Equal,
-            };
-            (tag, line.to_owned())
-        })
-        .collect()
+}
+
+fn line_diff<'a>(before: &'a str, after: &'a str) -> TextDiff<'a, 'a, 'a, str> {
+    TextDiff::configure()
+        .timeout(Duration::from_millis(120))
+        .diff_lines(before, after)
+}
+
+fn patch_line(line: &str) -> (ChangeTag, String) {
+    let tag = match line.as_bytes().first() {
+        Some(b'+') => ChangeTag::Insert,
+        Some(b'-') => ChangeTag::Delete,
+        _ => ChangeTag::Equal,
+    };
+    (tag, line.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_by_side_rows_align_changes_and_preserve_hunk_line_numbers() {
+        let diff = FileDiff::from_patch(
+            "--- a/path\n+++ b/path\n@@ -7,3 +7,2 @@\n keep\n-before\n-remove\n+after\n@@ -21 +20,2 @@\n same\n+append\n",
+            true,
+        );
+        let sides: Vec<_> = diff
+            .rows
+            .iter()
+            .map(|row| {
+                let line = |line: DiffLine| (line.number, diff.patch[line.patch_index].1.as_str());
+                (row.before.map(line), row.after.map(line))
+            })
+            .collect();
+        assert_eq!(
+            sides,
+            [
+                (None, None),
+                (Some((7, " keep")), Some((7, " keep"))),
+                (Some((8, "-before")), Some((8, "+after"))),
+                (Some((9, "-remove")), None),
+                (None, None),
+                (Some((21, " same")), Some((20, " same"))),
+                (None, Some((21, "+append"))),
+            ]
+        );
+        let marks: Vec<_> = diff
+            .marks
+            .iter()
+            .map(|mark| (mark.kind, mark.rows.clone()))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                (ChangeKind::Deleted, 2..4),
+                (ChangeKind::Added, 2..3),
+                (ChangeKind::Added, 6..7)
+            ]
+        );
+    }
+
+    #[test]
+    fn editor_marks_project_staged_changes_through_buffer_edits() {
+        let baseline = EditorBaseline {
+            head: Some("header\noriginal\ncontext\nremoved\ntail\nfooter\n".into()),
+            index: Some("header\nstaged\ncontext\ntail\nfooter\n".into()),
+        };
+        let marks: Vec<_> = baseline
+            .marks("unsaved\nheader\nstaged\ncontext\ntail\nchanged\n")
+            .into_iter()
+            .map(|mark| (mark.kind, mark.rows, mark.staged))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                (ChangeKind::Added, 0..1, false),
+                (ChangeKind::Modified, 2..3, true),
+                (ChangeKind::Deleted, 4..4, true),
+                (ChangeKind::Modified, 5..6, false),
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn stage_diff_unstage_commit_and_switch() {
@@ -312,8 +647,14 @@ mod tests {
         assert!(status(root).await.unwrap().changes[0].unstaged());
         Operation::Stage(file.clone()).execute(root).await.unwrap();
         let patch = file_diff(&workspace, &file, true, false).await.unwrap();
+        let baseline = EditorBaseline::load(root, Path::new("with space.txt"), Some('A')).await;
+        let marks = baseline.marks("first line\n");
+        assert_eq!(marks.len(), 1);
+        assert!(marks[0].staged);
+        assert_eq!(marks[0].kind, ChangeKind::Added);
         assert!(
             patch
+                .patch
                 .iter()
                 .any(|(tag, line)| *tag == ChangeTag::Insert && line == "+first line")
         );
@@ -328,6 +669,27 @@ mod tests {
             .await
             .unwrap();
         assert!(status(root).await.unwrap().changes.is_empty());
+        workspace
+            .atomic_write(&file, "staged line\n", false)
+            .unwrap();
+        Operation::Stage(file.clone()).execute(root).await.unwrap();
+        workspace
+            .atomic_write(&file, "working line\n", false)
+            .unwrap();
+        let baseline = EditorBaseline::load(root, Path::new("with space.txt"), Some('M')).await;
+        let marks = baseline.marks("unsaved buffer\n");
+        assert_eq!(marks.len(), 1);
+        assert!(!marks[0].staged);
+        assert_eq!(marks[0].kind, ChangeKind::Modified);
+        for (staged, left, right) in [
+            (true, "-first line", "+staged line"),
+            (false, "-staged line", "+working line"),
+        ] {
+            let diff = file_diff(&workspace, &file, staged, false).await.unwrap();
+            let row = &diff.rows[0];
+            assert_eq!(diff.patch[row.before.unwrap().patch_index].1, left);
+            assert_eq!(diff.patch[row.after.unwrap().patch_index].1, right);
+        }
         run(root, &["branch", "review"].map(Into::into), 32768, 10)
             .await
             .unwrap();

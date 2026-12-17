@@ -1,4 +1,4 @@
-use super::{accent, button, heading, primary};
+use super::{accent, button, diff, heading, overview, primary};
 use crate::{
     app::{Dialog, Ide},
     editor::{Conflict, Syntax, label},
@@ -299,12 +299,14 @@ impl Ide {
     }
 
     pub fn editor_panel(&mut self, ui: &mut Ui) {
-        if self.docs.is_empty() {
+        if self.docs.is_empty() && self.git_diffs.is_empty() {
             self.welcome(ui);
             return;
         }
         let mut close = None;
         let mut switch = None;
+        let mut close_diff = None;
+        let mut switch_diff = None;
         Frame::NONE
             .fill(ui.visuals().panel_fill)
             .inner_margin(Margin::symmetric(7, 4))
@@ -334,15 +336,55 @@ impl Ide {
                                 });
                                 ui.separator();
                             }
+                            for (index, tab) in self.git_diffs.iter().enumerate() {
+                                ui.push_id(("diff", tab.key), |ui| {
+                                    let title = format!(
+                                        "{} · {}",
+                                        label(&tab.path),
+                                        if tab.staged { "Staged" } else { "Working tree" }
+                                    );
+                                    if ui
+                                        .selectable_label(self.selected_diff == Some(index), title)
+                                        .on_hover_text(tab.path.display().to_string())
+                                        .clicked()
+                                    {
+                                        switch_diff = Some(index);
+                                    }
+                                    if button(ui, "×", "Close diff").clicked() {
+                                        close_diff = Some(index);
+                                    }
+                                });
+                                ui.separator();
+                            }
                         });
                     });
             });
         if let Some(index) = switch {
-            self.selected = Some(index);
-            self.schedule_save();
+            self.select_doc(index);
+        }
+        if let Some(index) = switch_diff {
+            self.select_diff(index);
         }
         if let Some(index) = close {
             self.close_file(index, false);
+        }
+        if let Some(index) = close_diff {
+            self.close_diff(index);
+        }
+        if let Some(tab) = self
+            .selected_diff
+            .and_then(|index| self.git_diffs.get(index))
+        {
+            let relative = self
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.relative(&tab.path).ok())
+                .unwrap_or(&tab.path);
+            if diff::show(ui, tab, relative) {
+                let result = self.open_doc(tab.path.clone(), None);
+                self.report(result);
+            }
+            return;
         }
         let Some(index) = self.selected else {
             return;
@@ -351,6 +393,11 @@ impl Ide {
             return;
         };
         let doc = &mut self.docs[index];
+        let marks = self
+            .editor_changes
+            .as_ref()
+            .filter(|state| self.git.repository && state.path == doc.path)
+            .map_or(&[][..], |state| state.marks.as_slice());
         let mut result = Ok(());
         let mut diff = None;
         ui.horizontal(|ui| {
@@ -479,6 +526,8 @@ impl Ide {
                 });
             if changed {
                 doc.set_dirty(&workspace);
+                doc.revision = doc.revision.wrapping_add(1);
+                ui.ctx().request_repaint();
             }
             if reset {
                 self.find = None;
@@ -486,104 +535,162 @@ impl Ide {
         }
         if let Some(rope) = &doc.preview {
             ui.weak("Large-file preview · read-only");
+            let overview = self
+                .git
+                .repository
+                .then(|| overview::Overview::reserve(ui, doc.widget_id().with("changes")));
             let mut scroll = ScrollArea::both().id_salt(("preview", &doc.path));
+            if let Some(overview) = &overview {
+                scroll = overview.scroll(scroll);
+            }
             if let Some(row) = doc.preview_jump.take() {
                 scroll = scroll
                     .vertical_scroll_offset(row as f32 * (18.0 + ui.spacing().item_spacing.y));
             }
-            scroll.show_rows(ui, 18.0, rope.len_lines(), |ui, range| {
+            let count = rope.len_lines();
+            let output = scroll.show_rows(ui, 18.0, count, |ui, range| {
                 for index in range {
                     let line: String = rope.line(index).chars().take(1500).collect();
-                    ui.monospace(format!(
-                        "{:>5}  {}",
-                        index + 1,
-                        line.trim_end_matches(['\r', '\n'])
-                    ));
+                    let row = ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "  {:>5}  {}",
+                                index + 1,
+                                line.trim_end_matches(['\r', '\n'])
+                            ))
+                            .monospace()
+                            .line_height(Some(18.0)),
+                        )
+                        .extend(),
+                    );
+                    overview::gutter(
+                        ui,
+                        row.rect.left() + 2.0,
+                        index..index + 1,
+                        count,
+                        marks,
+                        |line| {
+                            if line == index {
+                                row.rect.top()
+                            } else {
+                                row.rect.bottom()
+                            }
+                        },
+                    );
                 }
             });
+            if let Some(overview) = overview {
+                overview.paint(ui, &output, count, marks, false);
+            }
         } else {
             doc.highlighter();
             let id = doc.widget_id();
-            ScrollArea::both()
+            let overview = self
+                .git
+                .repository
+                .then(|| overview::Overview::reserve(ui, id.with("changes")));
+            let scroll = ScrollArea::both()
                 .id_salt(("editor", &doc.path))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let gutter = 45.0;
-                    let minimum = ui.available_size_before_wrap();
-                    ui.horizontal_top(|ui| {
-                        let (_gutter_id, rect) = ui.allocate_space(vec2(gutter, 1.0));
-                        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _| {
-                            let job = Syntax::layout(
-                                doc.syntax.as_mut(),
-                                ui,
-                                text.as_str(),
-                                f32::INFINITY,
-                            );
-                            ui.fonts_mut(|fonts| fonts.layout_job(job))
-                        };
-                        if let Some(range) = &doc.jump {
-                            let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-                            state.cursor.set_char_range(Some(CCursorRange::two(
-                                CCursor::new(range.start),
-                                CCursor::new(range.end),
-                            )));
-                            TextEdit::store_state(ui.ctx(), id, state);
-                            ui.memory_mut(|memory| memory.request_focus(id));
+                .auto_shrink([false, false]);
+            let scroll = if let Some(overview) = &overview {
+                overview.scroll(scroll)
+            } else {
+                scroll
+            };
+            let output = scroll.show(ui, |ui| {
+                let gutter = 45.0;
+                let minimum = ui.available_size_before_wrap();
+                ui.horizontal_top(|ui| {
+                    let (_gutter_id, rect) = ui.allocate_space(vec2(gutter, 1.0));
+                    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _| {
+                        let job =
+                            Syntax::layout(doc.syntax.as_mut(), ui, text.as_str(), f32::INFINITY);
+                        ui.fonts_mut(|fonts| fonts.layout_job(job))
+                    };
+                    if let Some(range) = &doc.jump {
+                        let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                        state.cursor.set_char_range(Some(CCursorRange::two(
+                            CCursor::new(range.start),
+                            CCursor::new(range.end),
+                        )));
+                        TextEdit::store_state(ui.ctx(), id, state);
+                        ui.memory_mut(|memory| memory.request_focus(id));
+                    }
+                    let mut dirty = workspace.dirty.lock().unwrap();
+                    let output = TextEdit::multiline(&mut doc.text)
+                        .id(id)
+                        .frame(Frame::NONE)
+                        .font(FontId::monospace(13.0))
+                        .margin(Margin::symmetric(3, 0))
+                        .desired_width((minimum.x - gutter - 7.0).max(90.0))
+                        .desired_rows(1)
+                        .lock_focus(true)
+                        .char_limit(EDIT_LIMIT / 2)
+                        .layouter(&mut layouter)
+                        .show(ui);
+                    if output.response.changed() {
+                        doc.revision = doc.revision.wrapping_add(1);
+                        ui.ctx().request_repaint();
+                        if doc.dirty() {
+                            dirty.insert(doc.path.clone());
+                        } else {
+                            dirty.remove(&doc.path);
                         }
-                        let mut dirty = workspace.dirty.lock().unwrap();
-                        let output = TextEdit::multiline(&mut doc.text)
-                            .id(id)
-                            .frame(Frame::NONE)
-                            .font(FontId::monospace(13.0))
-                            .margin(Margin::symmetric(3, 0))
-                            .desired_width((minimum.x - gutter - 7.0).max(90.0))
-                            .desired_rows(1)
-                            .lock_focus(true)
-                            .char_limit(EDIT_LIMIT / 2)
-                            .layouter(&mut layouter)
-                            .show(ui);
-                        if output.response.changed() {
-                            if doc.dirty() {
-                                dirty.insert(doc.path.clone());
-                            } else {
-                                dirty.remove(&doc.path);
-                            }
-                        }
-                        drop(dirty);
-                        if let Some(cursor) = output.cursor_range {
-                            let range = cursor.as_sorted_char_range();
-                            doc.selection = Some(range.start.0..range.end.0);
-                        }
-                        let painter = ui.painter_at(ui.clip_rect());
-                        let color = ui.visuals().weak_text_color();
-                        let origin = output.galley_pos;
-                        let rows = &output.galley.rows;
-                        let clip = ui.clip_rect();
-                        let first = rows
-                            .partition_point(|row| row.pos.y + origin.y + row.size.y < clip.top());
-                        for (index, row) in rows
-                            .iter()
-                            .enumerate()
-                            .skip(first)
-                            .take_while(|(_, row)| row.pos.y + origin.y < clip.bottom())
-                        {
-                            painter.text(
-                                pos2(rect.right() - 4.0, row.pos.y + origin.y + row.size.y / 2.0),
-                                Align2::RIGHT_CENTER,
-                                (index + 1).to_string(),
-                                FontId::monospace(11.0),
-                                color,
-                            );
-                        }
-                        if let Some(range) = doc.jump.take() {
-                            let rect = output
-                                .galley
-                                .pos_from_cursor(CCursor::new(range.start))
-                                .translate(origin.to_vec2());
-                            ui.scroll_to_rect(rect, Some(Align::Center));
-                        }
-                    });
-                });
+                    }
+                    drop(dirty);
+                    if let Some(cursor) = output.cursor_range {
+                        let range = cursor.as_sorted_char_range();
+                        doc.selection = Some(range.start.0..range.end.0);
+                    }
+                    let painter = ui.painter_at(ui.clip_rect());
+                    let color = ui.visuals().weak_text_color();
+                    let origin = output.galley_pos;
+                    let rows = &output.galley.rows;
+                    let clip = ui.clip_rect();
+                    let first =
+                        rows.partition_point(|row| row.pos.y + origin.y + row.size.y < clip.top());
+                    let end = rows.partition_point(|row| row.pos.y + origin.y < clip.bottom());
+                    overview::gutter(
+                        ui,
+                        rect.left() + 3.0,
+                        first..end,
+                        rows.len(),
+                        marks,
+                        |index| {
+                            origin.y
+                                + rows
+                                    .get(index)
+                                    .map_or(output.galley.size().y, |row| row.pos.y)
+                        },
+                    );
+                    for (index, row) in rows
+                        .iter()
+                        .enumerate()
+                        .skip(first)
+                        .take_while(|(_, row)| row.pos.y + origin.y < clip.bottom())
+                    {
+                        painter.text(
+                            pos2(rect.right() - 4.0, row.pos.y + origin.y + row.size.y / 2.0),
+                            Align2::RIGHT_CENTER,
+                            (index + 1).to_string(),
+                            FontId::monospace(11.0),
+                            color,
+                        );
+                    }
+                    if let Some(range) = doc.jump.take() {
+                        let rect = output
+                            .galley
+                            .pos_from_cursor(CCursor::new(range.start))
+                            .translate(origin.to_vec2());
+                        ui.scroll_to_rect(rect, Some(Align::Center));
+                    }
+                    rows.len()
+                })
+                .inner
+            });
+            if let Some(overview) = overview {
+                overview.paint(ui, &output, output.inner, marks, false);
+            }
         }
         self.report(result);
         if let Some((title, lines)) = diff {

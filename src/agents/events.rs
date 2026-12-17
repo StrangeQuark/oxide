@@ -178,6 +178,16 @@ pub enum Event {
     OpenLogin(String),
     CodexFinishingSignIn,
     CodexAccount(bool),
+    CodexFork(HistoryItem),
+    CodexGoal {
+        objective: String,
+        status: Option<String>,
+    },
+    CodexCommandFinished {
+        title: Option<&'static str>,
+        text: String,
+    },
+    Notice(String),
     Connected {
         version: String,
         capabilities: Capabilities,
@@ -191,6 +201,7 @@ pub enum Event {
     ReplayStarted,
     Update(Update),
     PromptStarted(String),
+    AgentTurnStarted,
     PromptFinished(String),
     History {
         items: Vec<HistoryItem>,

@@ -1,6 +1,8 @@
 mod agent;
 mod dialogs;
+mod diff;
 mod markdown;
+mod overview;
 mod workbench;
 
 use crate::app::{Dialog, Ide, Sidebar};
@@ -579,14 +581,25 @@ impl Ide {
                 input: String::new(),
             });
         }
-        if take(command, Key::W)
-            && let Some(index) = self.selected
-        {
-            self.close_file(index, false);
+        if take(command, Key::W) {
+            if let Some(index) = self.selected_diff {
+                self.close_diff(index);
+            } else if let Some(index) = self.selected {
+                self.close_file(index, false);
+            }
         }
-        if take(command, Key::Tab) && !self.docs.is_empty() {
-            self.selected = Some((self.selected.unwrap_or(0) + 1) % self.docs.len());
-            self.schedule_save();
+        let document_count = self.docs.len();
+        let tab_count = document_count + self.git_diffs.len();
+        if take(command, Key::Tab) && tab_count > 0 {
+            let index = self
+                .selected
+                .or_else(|| self.selected_diff.map(|diff| document_count + diff))
+                .map_or(0, |index| (index + 1) % tab_count);
+            if index < document_count {
+                self.select_doc(index);
+            } else {
+                self.select_diff(index - document_count);
+            }
         }
     }
 
