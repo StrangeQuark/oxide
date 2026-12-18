@@ -16,7 +16,7 @@ name = "oxide-mock-agent"
 path = "tests/fixtures/mock_agent.rs"
 
 [dependencies]
-acp = { package = "agent-client-protocol", version = "=5.6.1" }
+acp = { package = "agent-client-protocol", version = "=5.6.1", features = ["unstable_auth_status", "unstable_session_fork"] }
 alacritty_terminal = "=0.26.0"
 anyhow = "1.0"
 base64 = "0.22"

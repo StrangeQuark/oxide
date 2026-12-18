@@ -62,6 +62,7 @@ struct Fixture {
     turn: Value,
     auth: bool,
     require_auth: bool,
+    account_api: bool,
     auth_form: bool,
     auth_reply: Option<Value>,
     cancel: Arc<AtomicBool>,
@@ -75,17 +76,36 @@ impl Fixture {
         let params = &req["params"];
         match method {
             "initialize" => {
+                let mut capabilities = json!({"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},
+                    "sessionCapabilities":{"list":{},"resume":{},"close":{},"delete":{}}});
+                if self.account_api {
+                    capabilities["auth"] = json!({"status":{},"logout":{}});
+                    capabilities["sessionCapabilities"]["fork"] = json!({});
+                }
                 result(
                     id,
                     json!({
                         "protocolVersion":1,
                         "agentInfo":{"name":"oxide-fixture","title":"Deterministic Mock","version":"1.0.0"},
-                        "agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},
-                            "sessionCapabilities":{"list":{},"resume":{},"close":{},"delete":{}}},
+                        "agentCapabilities":capabilities,
                         "authMethods":[{"id":"fixture-login","name":"Mock OAuth"},
                             {"id":"fixture-tty","name":"Mock PTY login","type":"terminal","args":["--terminal-login"]}]
                     }),
                 );
+            }
+            "auth/status" if self.account_api => {
+                let state = if !self.require_auth {
+                    "not_required"
+                } else if self.auth {
+                    "authenticated"
+                } else {
+                    "unauthenticated"
+                };
+                result(id, json!({"state":state}));
+            }
+            "logout" if self.account_api => {
+                self.auth = false;
+                result(id, json!({}));
             }
             "authenticate" if params["methodId"] == "fixture-login" => {
                 if self.auth_form {
@@ -128,7 +148,7 @@ impl Fixture {
                 update(
                     &self.session,
                     json!({"sessionUpdate":"available_commands_update","availableCommands":[
-                        {"name":"fixture","description":"Run the mock workflow"}
+                        {"name":"fixture","description":"Run the mock command","input":{"hint":"a value"}}
                     ]}),
                 );
             }
@@ -140,6 +160,11 @@ impl Fixture {
                 ]}),
             ),
             "session/delete" | "session/close" => result(id, json!({})),
+            "session/fork" if self.account_api => {
+                assert_eq!(params["sessionId"], self.session);
+                assert_eq!(params["cwd"].as_str(), self.cwd.to_str());
+                result(id, json!({"sessionId":"fixture-branch"}));
+            }
             "session/set_config_option" => {
                 let selected = params["value"].as_str().unwrap_or("fixture-a");
                 result(id, json!({"configOptions":settings(selected)}));
@@ -200,6 +225,37 @@ impl Fixture {
             }
         }
         text(session, "user_message_chunk", prompt);
+        if let Some(argument) = prompt.strip_prefix("/fixture ") {
+            update(
+                session,
+                json!({"sessionUpdate":"usage_update","used":29,"size":2000,"cost":{"amount":0.01,"currency":"USD"}}),
+            );
+            text(
+                session,
+                "agent_message_chunk",
+                &format!("Mock command received {argument}"),
+            );
+            finish(&self.turn, "end_turn");
+            return;
+        }
+        if prompt == "report an edit" {
+            let file = self.cwd.join("sample.txt");
+            let before = std::fs::read_to_string(&file).unwrap();
+            let after = "Updated by fixture\n";
+            std::fs::write(&file, after).unwrap();
+            let diff = json!({"type":"diff","path":file,"oldText":before,"newText":after});
+            update(
+                session,
+                json!({"sessionUpdate":"tool_call","toolCallId":"fixture-edit","title":"Edit sample.txt","status":"in_progress","content":[diff]}),
+            );
+            update(
+                session,
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"fixture-edit","status":"completed"}),
+            );
+            text(session, "agent_message_chunk", "Updated sample.txt");
+            finish(&self.turn, "end_turn");
+            return;
+        }
         update(
             session,
             json!({"sessionUpdate":"fixture_future_update","arbitrary":true}),
@@ -466,6 +522,7 @@ fn main() {
         turn: Value::Null,
         auth: false,
         require_auth: args.iter().any(|arg| arg == "--auth"),
+        account_api: args.iter().any(|arg| arg == "--account-api"),
         auth_form: args.iter().any(|arg| arg == "--auth-form"),
         auth_reply: None,
         cancel: Arc::new(AtomicBool::new(false)),

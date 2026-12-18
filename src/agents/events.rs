@@ -143,6 +143,8 @@ pub struct HistoryItem {
     #[serde(default)]
     pub native_codex: bool,
     #[serde(default)]
+    pub local_title: bool,
+    #[serde(default)]
     pub messages: VecDeque<Message>,
 }
 
@@ -153,6 +155,15 @@ pub struct Capabilities {
     pub delete: bool,
     pub image: bool,
     pub embedded: bool,
+    pub logout: bool,
+    pub fork: bool,
+}
+
+#[derive(Debug)]
+pub struct SessionUsage {
+    pub used: u64,
+    pub size: u64,
+    pub cost: Option<(f64, String)>,
 }
 
 #[derive(Debug)]
@@ -167,6 +178,7 @@ pub enum Update {
     Title(String),
     Commands(Vec<(String, String)>),
     Settings(Vec<Setting>),
+    Usage(SessionUsage),
     Mode(String),
     SettingValue(String, Value),
     Unknown(String),
@@ -178,6 +190,18 @@ pub enum Event {
     OpenLogin(String),
     CodexFinishingSignIn,
     CodexAccount(bool),
+    SignInRequired,
+    AgentSignedOut,
+    AgentFork(HistoryItem),
+    CodexGoal {
+        objective: String,
+        status: Option<String>,
+    },
+    CodexCommandFinished {
+        title: Option<&'static str>,
+        text: String,
+    },
+    Notice(String),
     Connected {
         version: String,
         capabilities: Capabilities,
@@ -191,6 +215,7 @@ pub enum Event {
     ReplayStarted,
     Update(Update),
     PromptStarted(String),
+    AgentTurnStarted,
     PromptFinished(String),
     History {
         items: Vec<HistoryItem>,

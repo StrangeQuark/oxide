@@ -3,6 +3,11 @@ use crate::{
     agents::{
         backend::{Attachment, Command},
         changes::TurnChanges,
+        codex::{SLASH_COMMANDS, allowed_during_turn, slash_command},
+        commands::{
+            AvailableCommands, EDITOR_COMMANDS, editor_aliases, editor_command, model_category,
+            model_setting, provider_owns, resolve_editor_command, split_command,
+        },
         events::{HistoryItem, Message, MessagePhase, Role, Setting},
         session::{Conversation, NEW_CONVERSATION},
     },
@@ -37,6 +42,116 @@ enum Action {
 
 const MESSAGE_ACTION_HEIGHT: f32 = 26.0;
 
+fn slash_prefix<'a>(query: &egui::CompletionQuery<'a>) -> Option<&'a str> {
+    (query.is_at_start() && query.word == query.text)
+        .then(|| query.word.strip_prefix('/'))
+        .flatten()
+}
+
+fn slash_suggestion(name: &str, description: &str) -> egui::Suggestion {
+    egui::Suggestion::new(format!("/{name} "))
+        .content(format!("/{name}"))
+        .description(description.to_owned())
+}
+
+fn command_suggestions(
+    query: &egui::CompletionQuery<'_>,
+    settings: &[Setting],
+    busy: bool,
+    native: bool,
+    available: AvailableCommands,
+    advertised: &[(String, String)],
+    profile: &str,
+) -> Vec<egui::Suggestion> {
+    if let Some(prefix) = slash_prefix(query) {
+        let prefix = prefix.to_ascii_lowercase();
+        if native {
+            return SLASH_COMMANDS
+                .iter()
+                .filter(|(name, _)| {
+                    name.starts_with(&prefix) && (!busy || allowed_during_turn(name))
+                })
+                .map(|(name, description)| slash_suggestion(name, description))
+                .collect();
+        }
+        if busy {
+            let status = if provider_owns(advertised, "status") {
+                "oxide:status"
+            } else {
+                "status"
+            };
+            return status
+                .starts_with(&prefix)
+                .then(|| slash_suggestion(status, "Show session details"))
+                .into_iter()
+                .collect();
+        }
+        let matches = |name: &str| name.to_ascii_lowercase().starts_with(&prefix);
+        return EDITOR_COMMANDS
+            .iter()
+            .filter_map(|(name, description)| {
+                if !editor_command(name, available, settings) {
+                    return None;
+                }
+                if provider_owns(advertised, name) {
+                    let qualified = format!("oxide:{name}");
+                    matches(&qualified).then(|| slash_suggestion(&qualified, description))
+                } else {
+                    matches(name).then(|| slash_suggestion(name, description))
+                }
+            })
+            .chain(
+                editor_aliases(profile)
+                    .iter()
+                    .filter_map(|(alias, target)| {
+                        if !matches(alias)
+                            || !editor_command(target, available, settings)
+                            || provider_owns(advertised, alias)
+                        {
+                            return None;
+                        }
+                        let (_, description) =
+                            EDITOR_COMMANDS.iter().find(|(name, _)| name == target)?;
+                        Some(slash_suggestion(alias, description))
+                    }),
+            )
+            .chain(
+                advertised
+                    .iter()
+                    .filter(|(name, _)| matches(name))
+                    .map(|(name, description)| slash_suggestion(name, description)),
+            )
+            .collect();
+    }
+    if busy {
+        return Vec::new();
+    }
+    let Some((command, argument)) = query.text.split_once(char::is_whitespace) else {
+        return Vec::new();
+    };
+    if argument.trim_start() != query.word {
+        return Vec::new();
+    }
+    let Some(command) = command.strip_prefix('/') else {
+        return Vec::new();
+    };
+    let command = command.to_ascii_lowercase();
+    let Some(command) = resolve_editor_command(profile, advertised, &command) else {
+        return Vec::new();
+    };
+    let prefix = query.word.to_ascii_lowercase();
+    model_setting(settings, command)
+        .into_iter()
+        .flat_map(|item| &item.choices)
+        .filter_map(|choice| {
+            let value = choice.value.as_str()?;
+            (value.to_ascii_lowercase().starts_with(&prefix)
+                || choice.label.to_ascii_lowercase().starts_with(&prefix))
+            .then(|| egui::Suggestion::new(format!("{value} ")).content(choice.label.clone()))
+        })
+        .collect()
+}
+
 enum MessageIcon {
     Copy,
     Reasoning,
@@ -45,7 +160,9 @@ enum MessageIcon {
 impl Ide {
     pub fn assistant_panel(&mut self, ui: &mut Ui) {
         let mut start = false;
+        let mut native = false;
         let mut needs_codex_account = false;
+        let mut connecting = None;
         ui.horizontal(|ui| {
             let name = self
                 .config
@@ -74,9 +191,22 @@ impl Ide {
                     .find(|thread| thread.profile == self.agent)
                     .map(|thread| thread.key);
             }
-            let native = self.codex_native();
+            native = self.codex_native();
             needs_codex_account = native && !matches!(self.codex_account, CodexAccount::Ready);
-            if needs_codex_account {
+            connecting = self
+                .thread
+                .and_then(|key| self.thread_index(key))
+                .filter(|&index| {
+                    let thread = &self.conversations[index];
+                    !thread.native_codex
+                        && (thread.auth_required
+                            || thread.signing_in
+                            || thread.signing_out
+                            || (thread.online
+                                && !thread.ready
+                                && (thread.error.is_none() || !thread.auth.is_empty())))
+                });
+            if needs_codex_account || connecting.is_some() {
                 return;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -96,6 +226,28 @@ impl Ide {
                     self.report(result);
                     needs_codex_account = self.codex_account_needed();
                 }
+                if !native
+                    && let Some(key) = self.thread
+                    && let Some(thread) = self
+                        .thread_index(key)
+                        .and_then(|index| self.conversations.get(index))
+                    && thread.online
+                    && thread.ready
+                    && thread.capabilities.as_ref().is_some_and(|caps| caps.logout)
+                    && ui
+                        .add_enabled(
+                            !thread.signing_out
+                                && !self.conversations.iter().any(|other| {
+                                    other.profile == thread.profile
+                                        && (other.busy || other.signing_in || other.send_when_ready)
+                                }),
+                            Button::new("Sign out"),
+                        )
+                        .clicked()
+                {
+                    let result = self.sign_out_agent(key);
+                    self.report(result);
+                }
                 if ui.selectable_label(self.history_open, "History").clicked() {
                     self.history_open = !self.history_open;
                 }
@@ -107,6 +259,13 @@ impl Ide {
         if needs_codex_account {
             ui.separator();
             self.codex_account_panel(ui);
+            return;
+        }
+        if let Some(index) = connecting {
+            ui.separator();
+            if let Some(action) = self.agent_connection_panel(ui, index) {
+                self.apply_assistant_action(self.thread, action);
+            }
             return;
         }
         if start {
@@ -161,7 +320,7 @@ impl Ide {
         let key = self.thread;
         let index = key.and_then(|key| self.thread_index(key));
         let mut action = if index.is_some() || self.assistant_setup(ui) {
-            self.composer(ui, index)
+            self.composer(ui, index, native)
         } else {
             None
         };
@@ -180,7 +339,7 @@ impl Ide {
         }
     }
 
-    fn composer(&mut self, ui: &mut Ui, index: Option<usize>) -> Option<Action> {
+    fn composer(&mut self, ui: &mut Ui, index: Option<usize>, native: bool) -> Option<Action> {
         let trusted = self.trusted();
         let workspace = self.workspace.as_ref().map(|workspace| &workspace.root);
         let files = self.files.as_deref().unwrap_or_default();
@@ -192,10 +351,22 @@ impl Ide {
             .and_then(|doc| doc.selection.as_ref())
             .is_some_and(|range| !range.is_empty());
         let key = self.thread;
+        let open_model_picker = key.is_some() && self.open_model_picker == key;
+        if open_model_picker {
+            self.open_model_picker = None;
+        }
         let thread = index.map(|index| &mut self.conversations[index]);
+        let native = thread.as_ref().map_or(native, |thread| thread.native_codex);
         let ready = thread.as_ref().is_none_or(|thread| thread.ready);
         let online = thread.as_ref().is_none_or(|thread| thread.online);
         let busy = thread.as_ref().is_some_and(|thread| thread.busy);
+        let available = AvailableCommands {
+            ready: key.is_some() && ready,
+            fork: thread
+                .as_ref()
+                .and_then(|thread| thread.capabilities.as_ref())
+                .is_some_and(|caps| caps.fork),
+        };
         let queued = thread.as_ref().is_some_and(|thread| thread.send_when_ready);
         let auth_required = thread.as_ref().is_some_and(|thread| thread.auth_required);
         let image = thread
@@ -243,27 +414,50 @@ impl Ide {
                         draft.attachments.remove(index);
                     }
                 }
-                let response = ui.add_enabled(
-                    !queued,
-                    TextEdit::multiline(&mut draft.prompt)
+                let id = ui.make_persistent_id(("agent-prompt", &self.agent));
+                let completing_with_tab = ui.input(|input| {
+                    input.key_pressed(Key::Tab) && input.modifiers.is_none()
+                });
+                let completion = ui.add_enabled_ui(!queued, |ui| {
+                    let prompt = TextEdit::multiline(&mut draft.prompt)
                         .desired_width(f32::INFINITY)
                         .desired_rows(3)
                         .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                         .char_limit(48 * 1024)
-                        .hint_text("Ask the agent…  @file or /command"),
-                );
+                        .hint_text("Ask the agent…  @file or /command");
+                    egui::CompletionPopup::new(id).max_height(250.0).show(ui, prompt, |query| {
+                        if queued {
+                            return Vec::new();
+                        }
+                        command_suggestions(query, settings, busy, native, available, slash, &self.agent)
+                    })
+                }).inner;
+                let response = completion.text_edit.response;
                 if focus && !queued {
                     response.request_focus();
                 }
-                let send_enabled = ready && !busy && !queued && !draft.prompt.trim().is_empty();
-                if response.has_focus() && ui.input_mut(|input| {
+                let text = draft.prompt.trim();
+                let during_turn = if native {
+                    slash_command(text).is_some_and(|(command, _)| allowed_during_turn(command))
+                } else {
+                    split_command(text).is_some_and(|(command, _)| {
+                        resolve_editor_command(&self.agent, slash, &command.to_ascii_lowercase()) == Some("status")
+                    })
+                };
+                let send_enabled = ready && (!busy || during_turn) && !queued
+                    && !text.is_empty() && text != "/";
+                let accepted_command = native && !completing_with_tab
+                    && completion.accepted.is_some() && slash_command(text).is_some();
+                let enter = response.has_focus() && ui.input_mut(|input| {
                     let count = input.events.len();
                     input.events.retain(|event| !matches!(event,
                         egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. }
                             if modifiers.is_none() || modifiers.matches_exact(Modifiers::COMMAND)
                     ));
                     count != input.events.len()
-                }) && send_enabled {
+                });
+                if send_enabled && (accepted_command
+                    || (enter && !completion.is_open && completion.accepted.is_none())) {
                     action = Some(Action::Send);
                 }
                 if !queued && let Some(query) = draft
@@ -293,27 +487,6 @@ impl Ide {
                             }
                         });
                     }
-                } else if !queued && draft.prompt.starts_with('/')
-                    && !draft.prompt.contains(char::is_whitespace)
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        for (name, description) in slash.iter()
-                            .filter(|(name, _)| {
-                                name.starts_with(draft.prompt.trim_start_matches('/'))
-                            })
-                            .take(5)
-                        {
-                            if ui
-                                .small_button(format!("/{name}"))
-                                .on_hover_text(description)
-                                .clicked()
-                            {
-                                draft.prompt = format!("/{name} ");
-                                response.request_focus();
-                                break;
-                            }
-                        }
-                    });
                 }
                 let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
                 ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
@@ -338,18 +511,19 @@ impl Ide {
                     }
 
                     if ready && let Some(key) = key {
-                        let is_model_setting = |setting: &Setting| {
-                            matches!(setting.category.as_str(), "model" | "thought_level")
-                        };
-                        for setting in settings.iter().rev()
-                            .filter(|setting| is_model_setting(setting))
-                            .chain(settings.iter().rev().filter(|setting| !is_model_setting(setting)))
-                        {
+                        if let Some(setting_action) = model_picker(ui, key, settings, !busy, open_model_picker) {
+                            action = Some(setting_action);
+                        }
+                        for setting in settings.iter().rev().filter(|setting| {
+                            !matches!(model_category(setting), "model" | "thought_level" | "speed" | "model_config")
+                                && (!native || setting.id != "plan")
+                        }) {
                             if let Some(setting_action) = setting_picker(ui, key, setting, !busy) {
                                 action = Some(setting_action);
                             }
                         }
                     }
+
 
                     ui.add_enabled_ui(!queued, |ui| { ui.menu_button("+", |ui| {
                         if ui.add_enabled(editor_active, Button::new("Active file")).clicked() {
@@ -379,10 +553,7 @@ impl Ide {
     fn apply_assistant_action(&mut self, key: Option<u64>, action: Action) {
         match (key, action) {
             (_, Action::Send) => {
-                let result = match key {
-                    Some(key) => self.submit(key),
-                    None => self.send_new_conversation(),
-                };
+                let result = self.send_from_composer(key);
                 if result.is_ok() {
                     self.focus_prompt = true;
                 }
@@ -422,7 +593,7 @@ impl Ide {
                 let result = self.connect(key);
                 self.report(result);
             }
-            (Some(key), Action::CancelSignIn) => self.manager.close(key),
+            (Some(key), Action::CancelSignIn) => self.cancel_agent_sign_in(key),
             (Some(key), Action::Auth(id)) => self.authenticate_agent(key, id),
             (Some(key), Action::TerminalAuth(method)) => {
                 self.show_dialog(Dialog::Auth { key, method })
@@ -436,6 +607,65 @@ impl Ide {
             }
             (None, _) => {}
         }
+    }
+
+    fn send_from_composer(&mut self, key: Option<u64>) -> anyhow::Result<()> {
+        match key {
+            Some(key) => self.submit(key),
+            None if self.handle_editor_command(None)? => Ok(()),
+            None => self.send_new_conversation(),
+        }
+    }
+
+    fn agent_connection_panel(&self, ui: &mut Ui, index: usize) -> Option<Action> {
+        let thread = &self.conversations[index];
+        let profile = self
+            .config
+            .agents
+            .iter()
+            .find(|agent| agent.id == thread.profile);
+        let name = profile.map_or(thread.profile.as_str(), |agent| agent.name.as_str());
+        ui.add_space(15.0);
+        ui.label(RichText::new(format!("Connect {name}")).strong().size(19.0));
+        if thread.signing_out {
+            ui.label("Signing out…");
+        } else if thread.signing_in {
+            ui.label("Waiting for sign-in…");
+            if ui.button("Cancel sign-in").clicked() {
+                return Some(Action::CancelSignIn);
+            }
+        } else if !thread.online {
+            if primary(ui, "Connect").clicked() {
+                return Some(Action::Connect);
+            }
+        } else if thread.auth_required || thread.error.is_some() {
+            if let Some(error) = &thread.error {
+                ui.colored_label(ui.visuals().warn_fg_color, error);
+            }
+            if thread.auth.is_empty()
+                && let Some(url) = profile.and_then(|agent| agent.documentation.as_ref())
+                && ui.link("Agent sign-in instructions").clicked()
+            {
+                return Some(Action::Link(url.clone()));
+            }
+            for method in &thread.auth {
+                if primary(ui, &method.label)
+                    .on_hover_text(&method.description)
+                    .clicked()
+                {
+                    return Some(match &method.terminal {
+                        Some(method) => Action::TerminalAuth(method.clone()),
+                        None => Action::Auth(method.id.clone()),
+                    });
+                }
+            }
+        } else {
+            ui.label("Checking connection…");
+            if ui.button("Cancel connection").clicked() {
+                return Some(Action::CancelSignIn);
+            }
+        }
+        None
     }
 
     fn codex_account_panel(&mut self, ui: &mut Ui) {
@@ -644,6 +874,22 @@ fn conversation_panel(
     action: &mut Option<Action>,
 ) {
     let key = thread.key;
+    if thread.native_codex {
+        let plan = thread
+            .settings
+            .iter()
+            .any(|setting| setting.id == "plan" && setting.current == true);
+        if plan || thread.draft.ide_context {
+            ui.horizontal_wrapped(|ui| {
+                if plan {
+                    ui.weak("Plan mode");
+                }
+                if thread.draft.ide_context {
+                    ui.weak("IDE context on");
+                }
+            });
+        }
+    }
     if let Some(error) = &thread.error {
         let color = if thread.auth_required {
             ui.visuals().warn_fg_color
@@ -652,35 +898,6 @@ fn conversation_panel(
         };
         ui.colored_label(color, error);
     }
-    if !thread.native_codex
-        && thread.online
-        && !thread.signing_in
-        && (thread.auth_required || !thread.ready)
-    {
-        ui.horizontal_wrapped(|ui| {
-            for method in &thread.auth {
-                if ui
-                    .button(&method.label)
-                    .on_hover_text(&method.description)
-                    .clicked()
-                {
-                    *action = Some(match &method.terminal {
-                        Some(method) => Action::TerminalAuth(method.clone()),
-                        None => Action::Auth(method.id.clone()),
-                    });
-                }
-            }
-        });
-    }
-    if thread.signing_in {
-        ui.horizontal(|ui| {
-            ui.label("Waiting for sign-in…");
-            if ui.button("Cancel sign-in").clicked() {
-                *action = Some(Action::CancelSignIn);
-            }
-        });
-    }
-
     ScrollArea::vertical()
         .id_salt(("transcript", key))
         .auto_shrink([false, false])
@@ -1223,6 +1440,136 @@ fn render_activity<'a>(
     }
 }
 
+fn setting_label(setting: &Setting) -> &str {
+    setting
+        .choices
+        .iter()
+        .find(|choice| choice.value == setting.current)
+        .map_or(setting.label.as_str(), |choice| choice.label.as_str())
+}
+
+fn model_picker(
+    ui: &mut Ui,
+    key: u64,
+    settings: &[Setting],
+    enabled: bool,
+    open: bool,
+) -> Option<Action> {
+    let model = model_setting(settings, "model");
+    let effort = model_setting(settings, "reasoning");
+    let speed = model_setting(settings, "fast");
+    let extra = |setting: &&Setting| {
+        model_category(setting) == "model_config"
+            || (matches!(model_category(setting), "model" | "thought_level" | "speed")
+                && [model, effort, speed]
+                    .into_iter()
+                    .flatten()
+                    .all(|primary| primary.id != setting.id))
+    };
+    if model.is_none()
+        && effort.is_none()
+        && speed.is_none()
+        && !settings
+            .iter()
+            .any(|setting| model_category(setting) == "model_config")
+    {
+        return None;
+    }
+    let label = match (model, effort) {
+        (Some(model), Some(effort)) => {
+            format!("{} · {}", setting_label(model), setting_label(effort))
+        }
+        (Some(setting), None) | (None, Some(setting)) => setting_label(setting).to_owned(),
+        _ => "Model".into(),
+    };
+    let label = match speed {
+        Some(setting) if setting.current == true => format!("{label} · Fast"),
+        Some(setting) if setting.current.is_string() => {
+            format!("{label} · {}", setting_label(setting))
+        }
+        _ => label,
+    };
+    if ui.available_size_before_wrap().x < 175.0 {
+        ui.end_row();
+    }
+    let trigger = ui
+        .add_enabled(enabled, Button::new(&label).truncate())
+        .on_hover_text("Model, reasoning effort, and speed");
+    let popup = egui::Popup::menu(&trigger)
+        .align(egui::RectAlign::TOP_END)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(235.0);
+    let id = egui::Popup::default_response_id(&trigger);
+    if !enabled {
+        egui::Popup::close_id(ui.ctx(), id);
+        return None;
+    }
+    if open {
+        egui::Popup::open_id(ui.ctx(), id);
+    }
+    popup
+        .show(|ui| {
+            let mut action = None;
+            if let Some(model) = model {
+                ui.weak("Model");
+                ScrollArea::vertical().max_height(165.0).show(ui, |ui| {
+                    for choice in &model.choices {
+                        if ui
+                            .add(
+                                Button::selectable(choice.value == model.current, &choice.label)
+                                    .truncate(),
+                            )
+                            .on_hover_text(&choice.description)
+                            .clicked()
+                        {
+                            action = Some(Action::Setting(model.id.clone(), choice.value.clone()));
+                        }
+                    }
+                });
+            }
+            if let Some(effort) = effort {
+                if model.is_some() {
+                    ui.separator();
+                }
+                ui.weak("Reasoning effort");
+                ui.horizontal_wrapped(|ui| {
+                    for choice in &effort.choices {
+                        if ui
+                            .selectable_label(choice.value == effort.current, &choice.label)
+                            .on_hover_text(&choice.description)
+                            .clicked()
+                        {
+                            action = Some(Action::Setting(effort.id.clone(), choice.value.clone()));
+                        }
+                    }
+                });
+            }
+            if let Some(speed) = speed {
+                if model.is_some() || effort.is_some() {
+                    ui.separator();
+                }
+                if let Some(fast) = speed.current.as_bool() {
+                    if ui
+                        .selectable_label(fast, &speed.label)
+                        .on_hover_text(&speed.description)
+                        .clicked()
+                    {
+                        action = Some(Action::Setting(speed.id.clone(), Value::Bool(!fast)));
+                    }
+                } else if let Some(choice) = setting_picker(ui, key, speed, true) {
+                    action = Some(choice);
+                }
+            }
+            for setting in settings.iter().filter(extra) {
+                if let Some(choice) = setting_picker(ui, key, setting, true) {
+                    action = Some(choice);
+                }
+            }
+            action
+        })
+        .and_then(|response| response.inner)
+}
+
 fn setting_picker(ui: &mut Ui, key: u64, setting: &Setting, enabled: bool) -> Option<Action> {
     let width = match setting.category.as_str() {
         "model" => 94.0,
@@ -1232,11 +1579,7 @@ fn setting_picker(ui: &mut Ui, key: u64, setting: &Setting, enabled: bool) -> Op
     if ui.available_size_before_wrap().x < width {
         ui.end_row();
     }
-    let label = setting
-        .choices
-        .iter()
-        .find(|choice| choice.value == setting.current)
-        .map_or(setting.label.as_str(), |choice| choice.label.as_str());
+    let label = setting_label(setting);
     ui.add_enabled_ui(enabled, |ui| {
         let picker = egui::ComboBox::from_id_salt((key, &setting.id))
             .selected_text(label)

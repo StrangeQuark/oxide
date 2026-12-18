@@ -1,4 +1,8 @@
-use super::{backend::Attachment, changes::TurnChanges, events::*};
+use super::{
+    backend::Attachment,
+    changes::{FileChange, MAX_FILES, ReportedEdit, TurnChanges},
+    events::*,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -11,7 +15,7 @@ const MESSAGE_BYTES: usize = 48 * 1024;
 const MAX_MESSAGES: usize = 180;
 pub const NEW_CONVERSATION: &str = "New conversation";
 
-pub(super) fn conversation_title(text: &str) -> String {
+pub(crate) fn conversation_title(text: &str) -> String {
     const MAX_CHARS: usize = 160;
     let line = text
         .lines()
@@ -33,7 +37,8 @@ pub(super) fn conversation_title(text: &str) -> String {
 impl HistoryItem {
     pub fn repair_legacy_title(&mut self) {
         const LEGACY_LIMIT: usize = 54;
-        if self.title.chars().count() == LEGACY_LIMIT
+        if !self.local_title
+            && self.title.chars().count() == LEGACY_LIMIT
             && let Some(prompt) = self
                 .messages
                 .iter()
@@ -204,6 +209,7 @@ fn trim_tail(text: &mut String, limit: usize) {
 
 #[derive(Default)]
 pub struct Draft {
+    pub ide_context: bool,
     pub prompt: String,
     pub attachments: Vec<Attachment>,
 }
@@ -212,12 +218,15 @@ pub struct Conversation {
     pub key: u64,
     pub profile: String,
     pub title: String,
+    pub local_title: bool,
     pub session: Option<String>,
     pub native_codex: bool,
     pub signing_in: bool,
+    pub signing_out: bool,
     pub capabilities: Option<Capabilities>,
     pub auth: Vec<Auth>,
     pub settings: Vec<Setting>,
+    pub usage: Option<SessionUsage>,
     pub error: Option<String>,
     pub online: bool,
     pub ready: bool,
@@ -236,17 +245,75 @@ pub struct Conversation {
 }
 
 impl Conversation {
+    pub(crate) fn reported_edits(
+        &self,
+        workspace: &crate::workspace::Workspace,
+    ) -> Vec<ReportedEdit> {
+        let turn = self.transcript.turn;
+        let mut edits: Vec<ReportedEdit> = Vec::new();
+        let mut remaining = 384 * 1024;
+        for block in self
+            .transcript
+            .tools
+            .iter()
+            .rev()
+            .filter(|tool| tool.turn == turn && tool.fields["status"] == "completed")
+            .filter_map(|tool| tool.fields["content"].as_array())
+            .flat_map(|blocks| blocks.iter().rev().take(24))
+            .filter(|block| block["type"] == "diff")
+        {
+            if let (Some(path), Some(after)) = (block["path"].as_str(), block["newText"].as_str()) {
+                let path = std::path::Path::new(path);
+                let before = block["oldText"].as_str();
+                let size = after.len() + before.map_or(0, str::len);
+                if size <= remaining && workspace.relative(path).is_ok() {
+                    if let Some(later) = edits.iter_mut().find(|edit| edit.path == path) {
+                        if later.before.as_deref() == Some(after) {
+                            later.before = before.map(str::to_owned);
+                        }
+                    } else if edits.len() < MAX_FILES
+                        && !self.transcript.changes.get(&turn).is_some_and(|changes| {
+                            changes.files.iter().any(|file| file.path == path)
+                        })
+                    {
+                        edits.push(ReportedEdit {
+                            path: path.to_owned(),
+                            before: before.map(str::to_owned),
+                            after: after.to_owned(),
+                        });
+                    }
+                    remaining -= size;
+                }
+            }
+        }
+        edits
+    }
+
+    pub(crate) fn record_reported_edits(&mut self, turn: u64, changes: Vec<FileChange>) {
+        if !changes.is_empty() {
+            self.transcript
+                .changes
+                .entry(turn)
+                .or_default()
+                .record_reported(changes);
+        }
+        self.transcript.trim_changes();
+    }
+
     pub fn new(key: u64, profile: String, entry: Option<&HistoryItem>) -> Self {
         Self {
             key,
             profile,
             title: entry.map_or_else(|| NEW_CONVERSATION.into(), |entry| entry.title.clone()),
+            local_title: entry.is_some_and(|entry| entry.local_title),
             session: entry.map(|entry| entry.id.clone()),
             native_codex: entry.is_some_and(|entry| entry.native_codex),
             signing_in: false,
+            signing_out: false,
             capabilities: None,
             auth: Vec::new(),
             settings: Vec::new(),
+            usage: None,
             error: None,
             online: false,
             ready: false,
@@ -280,6 +347,7 @@ impl Conversation {
                 |caps| caps.load,
             ),
             native_codex: self.native_codex,
+            local_title: self.local_title,
             messages: self
                 .transcript
                 .messages
@@ -293,7 +361,20 @@ impl Conversation {
     pub fn apply(&mut self, event: Event) {
         match event {
             Event::Process(pid) => self.pid = Some(pid),
-            Event::OpenLogin(_) | Event::CodexFinishingSignIn | Event::CodexAccount(_) => {}
+            Event::OpenLogin(_)
+            | Event::CodexFinishingSignIn
+            | Event::CodexAccount(_)
+            | Event::AgentFork(_)
+            | Event::CodexGoal { .. }
+            | Event::CodexCommandFinished { .. }
+            | Event::AgentSignedOut
+            | Event::Notice(_) => {}
+            Event::SignInRequired => {
+                self.auth_required = true;
+                self.ready = false;
+                self.signing_in = false;
+                self.error = None;
+            }
             Event::Connected {
                 capabilities, auth, ..
             } => {
@@ -301,6 +382,8 @@ impl Conversation {
                 self.auth = auth;
                 self.online = true;
                 self.error = None;
+                self.slash.clear();
+                self.usage = None;
             }
             Event::Ready {
                 id,
@@ -338,6 +421,13 @@ impl Conversation {
                 self.transcript.push(message, false);
                 self.terminals.clear();
             }
+            Event::AgentTurnStarted => {
+                self.busy = true;
+                self.error = None;
+                self.transcript.begin();
+                self.transcript.active = true;
+                self.terminals.clear();
+            }
             Event::PromptFinished(_) => {
                 self.busy = false;
                 self.transcript.active = false;
@@ -351,6 +441,7 @@ impl Conversation {
                 self.transcript.active = false;
                 self.auth_required = auth_required;
                 self.signing_in = false;
+                self.signing_out = false;
                 if !auth_required {
                     self.send_when_ready = false;
                 }
@@ -362,6 +453,7 @@ impl Conversation {
             Event::Disconnected(reason) => {
                 self.online = false;
                 self.signing_in = false;
+                self.signing_out = false;
                 self.ready = false;
                 self.busy = false;
                 self.send_when_ready = false;
@@ -424,7 +516,7 @@ impl Conversation {
             }
             Update::Plan(plan) => target.plan = plan,
             Update::Commands(commands) => self.slash = commands,
-            Update::Title(title) if !title.trim().is_empty() => {
+            Update::Title(title) if !self.local_title && !title.trim().is_empty() => {
                 self.title = conversation_title(&title)
             }
             Update::Title(_) => {}
@@ -437,6 +529,7 @@ impl Conversation {
                 });
                 self.settings.extend(settings);
             }
+            Update::Usage(usage) => self.usage = Some(usage),
             Update::Mode(mode) => {
                 if let Some(setting) = self
                     .settings

@@ -40,6 +40,196 @@ fn launch(workspace: &Workspace, restore: Option<String>, account: &str) -> Laun
 }
 
 #[tokio::test]
+async fn native_slash_commands_use_the_codex_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(dir.path()).unwrap();
+    let mut manager = AgentManager::new(tokio::runtime::Handle::current(), Arc::new(|| {}));
+    manager
+        .start_backend(1, launch(&workspace, None, ""), true, None)
+        .unwrap();
+    assert!(matches!(event(&mut manager).await, Event::Process(_)));
+    assert!(matches!(event(&mut manager).await, Event::Connected { .. }));
+    assert!(matches!(
+        event(&mut manager).await,
+        Event::Error {
+            auth_required: true,
+            ..
+        }
+    ));
+    manager
+        .send(1, Command::Authenticate("chatgpt".into()))
+        .unwrap();
+    assert!(matches!(event(&mut manager).await, Event::OpenLogin(_)));
+    assert!(matches!(event(&mut manager).await, Event::Ready { .. }));
+
+    let send = |manager: &mut AgentManager, text: &str| {
+        manager
+            .send(
+                1,
+                Command::Prompt {
+                    text: text.into(),
+                    attachments: vec![],
+                },
+            )
+            .unwrap();
+    };
+    send(&mut manager, "/status");
+    let Event::CodexCommandFinished {
+        title: Some("Codex session"),
+        text,
+    } = event(&mut manager).await
+    else {
+        panic!("Expected the status dialog");
+    };
+    assert!(text.contains("Context · Usage unavailable"), "{text}");
+    assert!(
+        text.contains("5-hour limit · 87% left · Resets in"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Weekly limit · 10% left · Resets in"),
+        "{text}"
+    );
+    send(&mut manager, "/plan");
+    assert!(
+        matches!(event(&mut manager).await, Event::Update(Update::Settings(settings))
+        if settings.iter().any(|setting| setting.id == "plan" && setting.current == true))
+    );
+    assert!(matches!(
+        event(&mut manager).await,
+        Event::CodexCommandFinished { .. }
+    ));
+    manager
+        .send(
+            1,
+            Command::Setting {
+                id: "fast".into(),
+                value: serde_json::json!(true),
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(event(&mut manager).await, Event::Update(Update::Settings(settings))
+        if settings.iter().any(|setting| setting.id == "fast" && setting.current == true))
+    );
+    for text in ["Planning fixture", "/compact", "/review main"] {
+        send(&mut manager, text);
+        assert!(
+            matches!(event(&mut manager).await, Event::PromptStarted(prompt) if prompt == text)
+        );
+        if text == "/review main" {
+            assert!(
+                matches!(event(&mut manager).await, Event::Update(Update::MessageComplete(message))
+                if message.text == "Fixture review" && message.phase == MessagePhase::FinalAnswer)
+            );
+        }
+        assert!(matches!(
+            event(&mut manager).await,
+            Event::PromptFinished(_)
+        ));
+    }
+    send(&mut manager, "/status");
+    let Event::CodexCommandFinished {
+        title: Some("Codex session"),
+        text,
+    } = event(&mut manager).await
+    else {
+        panic!("Expected status despite the failed quota request");
+    };
+    assert!(
+        text.contains("Context · 41% left (279332 / 475000 tokens)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Usage limits · Could not refresh from Codex"),
+        "{text}"
+    );
+    send(&mut manager, "/plan off");
+    assert!(
+        matches!(event(&mut manager).await, Event::Update(Update::Settings(settings))
+        if settings.iter().all(|setting| setting.id != "plan"))
+    );
+    assert!(matches!(
+        event(&mut manager).await,
+        Event::CodexCommandFinished { .. }
+    ));
+    send(&mut manager, "/fast");
+    assert!(
+        matches!(event(&mut manager).await, Event::Update(Update::Settings(settings))
+        if settings.iter().any(|setting| setting.id == "fast" && setting.current == false))
+    );
+    assert!(matches!(
+        event(&mut manager).await,
+        Event::CodexCommandFinished { .. }
+    ));
+    for prompt in ["Standard speed fixture", "/init"] {
+        send(&mut manager, prompt);
+        assert!(matches!(event(&mut manager).await, Event::PromptStarted(text) if text == prompt));
+        assert!(matches!(
+            event(&mut manager).await,
+            Event::PromptFinished(_)
+        ));
+    }
+    send(&mut manager, "/fork");
+    assert!(
+        matches!(event(&mut manager).await, Event::AgentFork(entry) if entry.id == "fork-fixture")
+    );
+    assert!(matches!(
+        event(&mut manager).await,
+        Event::CodexCommandFinished { .. }
+    ));
+    send(&mut manager, "/rename Fixture title");
+    assert!(
+        matches!(event(&mut manager).await, Event::Update(Update::Title(title)) if title == "Fixture title")
+    );
+    assert!(matches!(
+        event(&mut manager).await,
+        Event::CodexCommandFinished { .. }
+    ));
+
+    let live = |manager: &mut AgentManager, text: &str| {
+        manager.send(1, Command::CodexCommand(text.into())).unwrap();
+    };
+    live(&mut manager, "/goal set Fixture goal");
+    assert!(matches!(
+        event(&mut manager).await,
+        Event::CodexCommandFinished { .. }
+    ));
+    assert!(matches!(event(&mut manager).await, Event::AgentTurnStarted));
+    live(&mut manager, "/goal");
+    assert!(
+        matches!(event(&mut manager).await, Event::CodexGoal { objective, status: Some(status) }
+        if objective == "Fixture goal" && status == "active")
+    );
+    live(&mut manager, "/mcp");
+    assert!(
+        matches!(event(&mut manager).await, Event::CodexCommandFinished { text, .. }
+        if text.contains("read_fixture") && text.contains("Signed in"))
+    );
+    live(&mut manager, "/goal pause");
+    assert!(matches!(
+        event(&mut manager).await,
+        Event::CodexCommandFinished { .. }
+    ));
+    assert!(matches!(
+        event(&mut manager).await,
+        Event::PromptFinished(_)
+    ));
+
+    manager
+        .send(
+            1,
+            Command::CodexFeedback {
+                text: "Fixture feedback".into(),
+                classification: "bug",
+                include_logs: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(event(&mut manager).await, Event::Notice(_)));
+}
+
+#[tokio::test]
 async fn account_setup_requires_login_and_usable_models_before_a_conversation() {
     let home = tempfile::tempdir().unwrap();
     let workspace = Workspace::open(home.path()).unwrap();

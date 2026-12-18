@@ -2,7 +2,7 @@ use super::{
     backend::{AgentBackend, Attachment, Command, Emitter, Handle, Launch},
     events::{
         Auth, AuthTerminal, Capabilities, Choice, Decision, Event, HistoryItem, Interaction,
-        Message, Question, Role, Setting, Update,
+        Message, Question, Role, SessionUsage, Setting, Update,
     },
     terminals::Terminal,
 };
@@ -692,6 +692,7 @@ async fn drive(
     let list = granted.session_capabilities.list.is_some();
     let load = granted.load_session || granted.session_capabilities.resume.is_some();
     let delete = granted.session_capabilities.delete.is_some();
+    let fork = granted.session_capabilities.fork.is_some() && load;
     let version = init.agent_info.map_or_else(
         || "Version unavailable".into(),
         |info| format!("{} {}", info.name, info.version),
@@ -708,15 +709,35 @@ async fn drive(
                 delete,
                 image: granted.prompt_capabilities.image,
                 embedded: granted.prompt_capabilities.embedded_context,
+                logout: granted.auth.logout.is_some(),
+                fork,
             },
         })
         .await;
 
-    let mut session = match setup(&cx, &shared, &launch, &granted).await {
-        Ok(id) => Some(id),
-        Err(error) => {
-            show_error(&shared, &error, secrets).await;
-            None
+    let needs_sign_in = granted.auth.status.is_some()
+        && tokio::time::timeout(
+            Duration::from_secs(2),
+            request_with_timeout(&cx, AuthStatusRequest::new()),
+        )
+        .await
+        .is_ok_and(|result| {
+            result.is_ok_and(|account| account.state == AuthState::Unauthenticated)
+        });
+    let mut session = if needs_sign_in {
+        shared.events.send(Event::SignInRequired).await;
+        None
+    } else {
+        match setup(&cx, &shared, &launch, &granted).await {
+            Ok(id) => Some(id),
+            Err(error) if error.code == acp::ErrorCode::AUTH_REQUIRED => {
+                shared.events.send(Event::SignInRequired).await;
+                None
+            }
+            Err(error) => {
+                show_error(&shared, &error, secrets).await;
+                None
+            }
         }
     };
     loop {
@@ -781,6 +802,43 @@ async fn drive(
                     }
                 }
             }
+            Command::SignOut if granted.auth.logout.is_some() => {
+                match request_with_timeout(&cx, LogoutRequest::new()).await {
+                    Ok(_) => {
+                        shared.events.send(Event::AgentSignedOut).await;
+                        shared.life.cancel();
+                        return Ok(());
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Command::Fork if fork => match &session {
+                Some(id) => match request_with_timeout(
+                    &cx,
+                    ForkSessionRequest::new(id.clone(), launch.workspace.root.clone()),
+                )
+                .await
+                {
+                    Ok(response) => {
+                        shared
+                            .events
+                            .send(Event::AgentFork(HistoryItem {
+                                agent: launch.spec.id.clone(),
+                                workspace: launch.workspace.root.clone(),
+                                id: response.session_id.0.to_string(),
+                                title: "Branched conversation".into(),
+                                resumable: true,
+                                native_codex: false,
+                                local_title: false,
+                                messages: Default::default(),
+                            }))
+                            .await;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                },
+                None => Err(acp::Error::invalid_request().data("Connect a session first")),
+            },
             Command::History(cursor) if list => {
                 match request_with_timeout(
                     &cx,
@@ -803,6 +861,7 @@ async fn drive(
                                 title: item.title.unwrap_or_else(|| "Conversation".into()),
                                 resumable: load,
                                 native_codex: false,
+                                local_title: false,
                                 messages: Default::default(),
                             })
                             .collect();
@@ -936,6 +995,12 @@ async fn setup(
         (parsed.session_id, response, false)
     };
     *shared.owned.lock().unwrap() = Some(id.clone());
+    if let Some(commands) = advertised_commands(&state["availableCommands"]) {
+        shared
+            .events
+            .send(Event::Update(Update::Commands(commands)))
+            .await;
+    }
     shared
         .events
         .send(Event::Ready {
@@ -1252,23 +1317,47 @@ fn convert_update(mut value: Value) -> Option<Update> {
                 .collect(),
         )),
         "session_info_update" => Update::Title(value["title"].as_str()?.to_owned()),
-        "available_commands_update" => Update::Commands(
-            value["availableCommands"]
-                .as_array()?
-                .iter()
-                .take(100)
-                .filter_map(|command| {
-                    Some((
-                        capped(command["name"].as_str()?, 80),
-                        capped(command["description"].as_str()?, 512),
-                    ))
-                })
-                .collect(),
-        ),
+        "available_commands_update" => {
+            Update::Commands(advertised_commands(&value["availableCommands"])?)
+        }
+        "usage_update" => Update::Usage(SessionUsage {
+            used: value["used"].as_u64()?,
+            size: value["size"].as_u64()?,
+            cost: value["cost"]["amount"].as_f64().zip(
+                value["cost"]["currency"]
+                    .as_str()
+                    .map(|unit| capped(unit, 20)),
+            ),
+        }),
         "config_option_update" => Update::Settings(settings(&value)),
         "current_mode_update" => Update::Mode(capped(value["currentModeId"].as_str()?, 128)),
         _ => Update::Unknown(capped(&kind, 120)),
     })
+}
+
+fn advertised_commands(value: &Value) -> Option<Vec<(String, String)>> {
+    Some(
+        value
+            .as_array()?
+            .iter()
+            .take(150)
+            .filter_map(|command| {
+                let name = command["name"].as_str()?.trim_start_matches('/').trim();
+                if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
+                    return None;
+                }
+                let description = capped(command["description"].as_str().unwrap_or_default(), 512);
+                let description = match command["input"]["hint"]
+                    .as_str()
+                    .filter(|hint| !hint.is_empty())
+                {
+                    Some(hint) => format!("{description} · {}", capped(hint, 128)),
+                    None => description,
+                };
+                Some((name.to_owned(), description))
+            })
+            .collect(),
+    )
 }
 
 fn file_uri(path: &Path) -> String {

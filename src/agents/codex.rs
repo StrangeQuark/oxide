@@ -19,6 +19,10 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
+mod slash;
+mod usage;
+pub(crate) use slash::{SLASH_COMMANDS, allowed_during_turn, slash_command};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CodexMode {
     Conversation,
@@ -118,6 +122,7 @@ async fn run(launch: Launch, handle: Handle, mode: CodexMode) -> Result<Option<b
         login: None,
         starting_turn: false,
         images: None,
+        context_usage: None,
     };
     let result = tokio::select! {
         result = drive(&mut wire, launch, handle, mode) => result,
@@ -157,6 +162,7 @@ struct Wire {
     login: Option<String>,
     starting_turn: bool,
     images: Option<tempfile::TempDir>,
+    context_usage: Option<usage::ContextUsage>,
 }
 
 impl Wire {
@@ -223,6 +229,12 @@ impl Wire {
             return Ok(());
         }
         match method {
+            "thread/tokenUsage/updated"
+                if self.thread.is_some()
+                    && params["threadId"].as_str() == self.thread.as_deref() =>
+            {
+                self.context_usage = usage::ContextUsage::read(&params["tokenUsage"]);
+            }
             "thread/name/updated"
                 if self.thread.is_some()
                     && params["threadId"].as_str() == self.thread.as_deref() =>
@@ -231,7 +243,14 @@ impl Wire {
                     self.update(Update::Title(name)).await;
                 }
             }
-            "turn/started" if self.starting_turn => self.turn = field(&params["turn"], "id"),
+            "turn/started" if self.thread.is_some() => {
+                if let Some(turn) = field(&params["turn"], "id") {
+                    if !self.starting_turn && self.turn.is_none() {
+                        self.events.send(Event::AgentTurnStarted).await;
+                    }
+                    self.turn = Some(turn);
+                }
+            }
             "turn/completed" if self.starting_turn || self.turn.is_some() => {
                 self.turn = None;
                 self.starting_turn = false;
@@ -252,11 +271,11 @@ impl Wire {
                         .await;
                 }
             }
-            "item/agentMessage/delta" | "item/reasoning/summaryTextDelta" => {
-                let role = if method == "item/agentMessage/delta" {
-                    Role::Agent
-                } else {
+            "item/agentMessage/delta" | "item/plan/delta" | "item/reasoning/summaryTextDelta" => {
+                let role = if method == "item/reasoning/summaryTextDelta" {
                     Role::Thought
+                } else {
+                    Role::Agent
                 };
                 self.update(Update::Message(Message::new(
                     role,
@@ -353,6 +372,19 @@ impl Wire {
                 if !summary.is_empty() {
                     let message =
                         Message::new(Role::Thought, bounded(&summary, 48 * 1024), Some(id));
+                    self.update(if replay {
+                        Update::Message(message)
+                    } else {
+                        Update::MessageComplete(message)
+                    })
+                    .await;
+                }
+            }
+            "exitedReviewMode" | "plan" if completed => {
+                let content = if kind == "plan" { "text" } else { "review" };
+                if let Some(text) = item[content].as_str() {
+                    let mut message = Message::new(Role::Agent, bounded(text, 48 * 1024), Some(id));
+                    message.phase = MessagePhase::FinalAnswer;
                     self.update(if replay {
                         Update::Message(message)
                     } else {
@@ -569,7 +601,15 @@ async fn drive(
     mut handle: Handle,
     mode: CodexMode,
 ) -> Result<Option<bool>> {
-    let init = wire.request("initialize", json!({"clientInfo":{"name":"oxide","title":"Oxide","version":env!("CARGO_PKG_VERSION")}})).await?;
+    let init = wire
+        .request(
+            "initialize",
+            json!({
+                "clientInfo":{"name":"oxide","title":"Oxide","version":env!("CARGO_PKG_VERSION")},
+                "capabilities":{"experimentalApi":mode == CodexMode::Conversation}
+            }),
+        )
+        .await?;
     wire.send(json!({"method":"initialized"})).await?;
     wire.events
         .send(Event::Connected {
@@ -583,6 +623,8 @@ async fn drive(
                 delete: false,
                 image: true,
                 embedded: false,
+                logout: false,
+                fork: true,
             },
             auth: vec![Auth {
                 id: "chatgpt".into(),
@@ -673,7 +715,7 @@ async fn drive(
                 continue;
             }
             command = handle.commands.recv() => command,
-            _ = tokio::time::sleep_until(deadline + idle), if wire.turn.is_none() && wire.login.is_none() => return Ok(None),
+            _ = tokio::time::sleep_until(deadline + idle), if wire.turn.is_none() && !wire.starting_turn && wire.login.is_none() => return Ok(None),
             _ = tokio::time::sleep_until(deadline + Duration::from_secs(300)), if wire.login.is_some() => {
                 if let Some(id) = wire.login.take() {
                     let _ = wire.request("account/login/cancel", json!({"loginId":id})).await;
@@ -692,8 +734,36 @@ async fn drive(
             Command::Authenticate(method) if method == "chatgpt" && wire.login.is_none() => {
                 login(wire).await
             }
-            Command::Prompt { text, attachments } if ready && wire.turn.is_none() => {
-                prompt(wire, &launch, &config, text, attachments).await
+            Command::Prompt { text, attachments }
+                if ready && wire.turn.is_none() && !wire.starting_turn =>
+            {
+                match slash::run(wire, &launch, &mut config, &text).await {
+                    Ok(false) => prompt(wire, &launch, &config, text, attachments).await,
+                    Ok(true) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
+            Command::CodexCommand(text)
+                if ready
+                    && slash_command(&text)
+                        .is_some_and(|(command, _)| allowed_during_turn(command)) =>
+            {
+                if let Err(error) = slash::run(wire, &launch, &mut config, &text).await {
+                    wire.events
+                        .send(Event::CodexCommandFinished {
+                            title: None,
+                            text: error.to_string(),
+                        })
+                        .await;
+                }
+                Ok(())
+            }
+            Command::CodexFeedback {
+                text,
+                classification,
+                include_logs,
+            } if ready && wire.turn.is_none() && !wire.starting_turn => {
+                slash::feedback(wire, text, classification, include_logs).await
             }
             Command::Stop if wire.turn.is_some() => wire
                 .request(
@@ -702,6 +772,12 @@ async fn drive(
                 )
                 .await
                 .map(|_| ()),
+            Command::Stop if wire.starting_turn => {
+                wire.events
+                    .send(Event::Notice("Waiting for Codex to start the turn".into()))
+                    .await;
+                Ok(())
+            }
             Command::Setting { id, value } if ready && wire.turn.is_none() => {
                 let result = config.set(&id, value);
                 if result.is_ok() {
@@ -868,7 +944,14 @@ async fn prompt(
     text: String,
     attachments: Vec<Attachment>,
 ) -> Result<()> {
-    let mut input = vec![json!({"type":"text","text":text})];
+    let input_text = match slash_command(&text) {
+        Some(("init", "")) => {
+            "Create an AGENTS.md scaffold with project-specific guidance for future coding agents. Inspect the repository first. If AGENTS.md already exists, leave it unchanged and report that it exists."
+        }
+        Some(("plan", instruction)) => instruction,
+        _ => &text,
+    };
+    let mut input = vec![json!({"type":"text","text":input_text})];
     let mut images = None;
     for (index, attachment) in attachments.into_iter().enumerate() {
         match attachment {
@@ -894,6 +977,7 @@ async fn prompt(
     wire.starting_turn = true;
     wire.images = images;
     let (approval, sandbox) = match config.access {
+        _ if config.plan => ("never", json!({"type":"readOnly","networkAccess":false})),
         Access::ReadOnly => (
             "on-request",
             json!({"type":"readOnly","networkAccess":false}),
@@ -912,6 +996,19 @@ async fn prompt(
     }
     if let Some(effort) = &config.effort {
         params["effort"] = json!(effort);
+    }
+    if config.plan {
+        params["collaborationMode"] = config.collaboration_mode(true);
+    }
+    if let Some(fast) = config.fast {
+        let tier = if fast {
+            config.fast_tier().map(|(id, _)| id)
+        } else {
+            Some("default")
+        };
+        if let Some(tier) = tier {
+            params["serviceTierForTurn"] = json!(tier);
+        }
     }
     let result = wire.request("turn/start", params).await;
     if wire.starting_turn {
@@ -960,6 +1057,7 @@ async fn history(wire: &mut Wire, launch: &Launch, cursor: Option<String>) -> Re
                         .unwrap_or("Codex conversation"),
                 ),
                 native_codex: true,
+                local_title: false,
                 resumable: true,
                 messages: Default::default(),
             })
@@ -988,6 +1086,8 @@ struct Settings {
     effort: Option<String>,
     models: Vec<Value>,
     access: Access,
+    fast: Option<bool>,
+    plan: bool,
 }
 
 impl Settings {
@@ -1000,6 +1100,12 @@ impl Settings {
             .or_else(|| self.models.first())
             .context("Codex did not return any usable models")?;
         self.model = field(model, "model");
+        self.plan = response["collaborationMode"]["mode"] == "plan";
+        self.fast = response.get("serviceTier").map(|tier| {
+            tier.as_str().is_some_and(|tier| {
+                is_fast_tier(tier) || self.fast_tier().is_some_and(|(id, _)| tier == id)
+            })
+        });
         self.effort = if model["model"] == response["model"]
             && self
                 .efforts()
@@ -1021,6 +1127,17 @@ impl Settings {
             .flatten()
     }
 
+    fn collaboration_mode(&self, plan: bool) -> Value {
+        json!({
+            "mode": if plan { "plan" } else { "default" },
+            "settings": {
+                "model": self.model,
+                "reasoning_effort": self.effort,
+                "developer_instructions": null
+            }
+        })
+    }
+
     fn set(&mut self, id: &str, value: Value) -> Result<()> {
         match id {
             "model" => {
@@ -1029,8 +1146,17 @@ impl Settings {
                     .iter()
                     .find(|model| model["model"] == value)
                     .context("Unknown Codex model")?;
+                let previous_effort = self.effort.clone();
                 self.model = field(model, "model");
-                self.effort = field(model, "defaultReasoningEffort");
+                self.effort = previous_effort
+                    .filter(|effort| {
+                        self.efforts()
+                            .any(|item| item["reasoningEffort"] == effort.as_str())
+                    })
+                    .or_else(|| field(model, "defaultReasoningEffort"));
+                if self.fast == Some(true) && self.fast_tier().is_none() {
+                    self.fast = Some(false);
+                }
             }
             "thought_level" => {
                 ensure!(
@@ -1039,6 +1165,14 @@ impl Settings {
                     "Unsupported reasoning effort"
                 );
                 self.effort = value.as_str().map(str::to_owned);
+            }
+            "fast" => {
+                let enabled = value.as_bool().context("Invalid Fast mode setting")?;
+                ensure!(
+                    !enabled || self.fast_tier().is_some(),
+                    "Fast mode is unavailable for this model"
+                );
+                self.fast = Some(enabled);
             }
             "mode" => {
                 self.access = match value.as_str() {
@@ -1114,8 +1248,66 @@ impl Settings {
                 });
             }
         }
+        if let Some((_, description)) = self.fast_tier() {
+            result.push(Setting {
+                id: "fast".into(),
+                label: if description.contains("1.5x") || description.contains("1.5×") {
+                    "Fast · 1.5×"
+                } else {
+                    "Fast speed"
+                }
+                .into(),
+                description: description.into(),
+                category: "speed".into(),
+                current: json!(self.fast == Some(true)),
+                choices: Vec::new(),
+            });
+        }
+        if self.plan {
+            result.push(Setting {
+                id: "plan".into(),
+                label: "Plan mode".into(),
+                description: String::new(),
+                category: "collaboration_mode".into(),
+                current: json!(true),
+                choices: Vec::new(),
+            });
+        }
         result
     }
+
+    fn fast_tier(&self) -> Option<(&str, &str)> {
+        const FAST_DESCRIPTION: &str = "Faster responses use more of your allowance";
+        let model = self
+            .models
+            .iter()
+            .find(|model| model["model"].as_str() == self.model.as_deref())?;
+        model["serviceTiers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tier| {
+                let id = tier["id"].as_str()?;
+                let fast = is_fast_tier(id)
+                    || tier["name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("fast"));
+                fast.then_some((id, tier["description"].as_str().unwrap_or(FAST_DESCRIPTION)))
+            })
+            .next()
+            .or_else(|| {
+                model["additionalSpeedTiers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|tier| tier == "fast")
+                    .then_some(("priority", FAST_DESCRIPTION))
+            })
+    }
+}
+
+fn is_fast_tier(tier: &str) -> bool {
+    matches!(tier, "fast" | "priority")
 }
 
 fn field(value: &Value, name: &str) -> Option<String> {
