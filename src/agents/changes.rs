@@ -1,10 +1,43 @@
-use crate::{git, workspace::Edit};
+use crate::{
+    git,
+    workspace::{Edit, TEXT_LIMIT, Workspace},
+};
 use similar::ChangeTag;
 use std::path::{Path, PathBuf};
 
 const PREVIEW_BYTES: usize = 16 * 1024;
 const PREVIEW_LINES: usize = 1500;
 pub const MAX_FILES: usize = 64;
+
+pub(crate) struct ReportedEdit {
+    pub path: PathBuf,
+    pub before: Option<String>,
+    pub after: String,
+}
+
+impl ReportedEdit {
+    pub(crate) fn verify(self, workspace: &Workspace) -> Option<FileChange> {
+        let actual = workspace.read_optional(&self.path, TEXT_LIMIT).ok()?;
+        let matches = match actual.as_deref() {
+            Some(text) => text == self.after,
+            None => self.after.is_empty() && self.before.is_some(),
+        };
+        if !matches {
+            return None;
+        }
+        match self.before {
+            Some(before) if actual.is_none() => {
+                FileChange::from_item(self.path, &before, "delete", false)
+            }
+            Some(before) if before != self.after => Some(FileChange::new(
+                self.path,
+                git::text_diff(&before, &self.after).into_iter(),
+            )),
+            None => FileChange::from_item(self.path, &self.after, "add", false),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct FileChange {
@@ -171,6 +204,19 @@ pub struct TurnChanges {
 }
 
 impl TurnChanges {
+    pub(super) fn record_reported(&mut self, changes: Vec<FileChange>) {
+        if !self.has_turn_diff {
+            for change in changes {
+                if self.files.len() >= MAX_FILES {
+                    break;
+                }
+                if !self.files.iter().any(|file| file.path == change.path) {
+                    self.files.push(change);
+                }
+            }
+        }
+    }
+
     pub(super) fn replace_diff(&mut self, diff: Vec<FileChange>) {
         self.has_turn_diff = true;
         self.files = diff;

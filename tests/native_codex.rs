@@ -172,7 +172,7 @@ async fn native_slash_commands_use_the_codex_protocol() {
     }
     send(&mut manager, "/fork");
     assert!(
-        matches!(event(&mut manager).await, Event::CodexFork(entry) if entry.id == "fork-fixture")
+        matches!(event(&mut manager).await, Event::AgentFork(entry) if entry.id == "fork-fixture")
     );
     assert!(matches!(
         event(&mut manager).await,

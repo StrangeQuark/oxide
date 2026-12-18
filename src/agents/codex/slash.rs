@@ -86,7 +86,7 @@ pub(super) async fn run(
                 .await?;
             let fork = &result["thread"];
             wire.events
-                .send(Event::CodexFork(HistoryItem {
+                .send(Event::AgentFork(HistoryItem {
                     agent: launch.spec.id.clone(),
                     workspace: launch.workspace.root.clone(),
                     id: field(fork, "id").context("Codex did not return a thread ID")?,
@@ -94,6 +94,7 @@ pub(super) async fn run(
                         fork["name"].as_str().unwrap_or("Branched conversation"),
                     ),
                     native_codex: true,
+                    local_title: false,
                     resumable: true,
                     messages: Default::default(),
                 }))

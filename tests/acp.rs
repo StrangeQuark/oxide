@@ -132,16 +132,7 @@ async fn negotiation_authentication_list_and_settings() {
         auth[1].terminal.as_ref().unwrap().args,
         ["--terminal-login"]
     );
-    test.wait(1, |e| {
-        matches!(
-            e,
-            Event::Error {
-                auth_required: true,
-                ..
-            }
-        )
-    })
-    .await;
+    test.wait(1, |e| matches!(e, Event::SignInRequired)).await;
     test.send(1, Command::Authenticate("fixture-login".into()));
     let Event::Question(question) = test.wait(1, |e| matches!(e, Event::Question(_))).await else {
         unreachable!()
@@ -202,6 +193,59 @@ async fn negotiation_authentication_list_and_settings() {
     assert!(next.is_none());
     test.send(1, Command::Delete("fixture-history".into()));
     test.wait(1, |e| matches!(e, Event::Deleted(_))).await;
+}
+
+#[tokio::test]
+async fn account_preflight_and_negotiated_commands() {
+    let mut test = Harness::new();
+    test.start(1, &["--auth", "--account-api"], None);
+    let (_, connected) = test.event().await;
+    assert!(matches!(connected, Event::Process(_)));
+    let Event::Connected { capabilities, .. } =
+        test.wait(1, |e| matches!(e, Event::Connected { .. })).await
+    else {
+        unreachable!();
+    };
+    assert!(capabilities.logout);
+    assert!(capabilities.fork);
+    test.wait(1, |e| matches!(e, Event::SignInRequired)).await;
+    test.send(1, Command::Authenticate("fixture-login".into()));
+    let mut ready = false;
+    let mut advertised = false;
+    while !(ready && advertised) {
+        match test.event().await.1 {
+            Event::Ready { .. } => ready = true,
+            Event::Update(Update::Commands(commands)) => {
+                assert_eq!(
+                    commands,
+                    [("fixture".into(), "Run the mock command · a value".into())]
+                );
+                advertised = true;
+            }
+            Event::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    test.prompt(1, "/fixture arguments with spaces");
+    let Event::Update(Update::Usage(usage)) = test
+        .wait(1, |e| matches!(e, Event::Update(Update::Usage(_))))
+        .await
+    else {
+        unreachable!();
+    };
+    assert_eq!((usage.used, usage.size), (29, 2000));
+    assert_eq!(
+        test.text(1).await,
+        "Mock command received arguments with spaces"
+    );
+    test.send(1, Command::Fork);
+    let Event::AgentFork(entry) = test.wait(1, |e| matches!(e, Event::AgentFork(_))).await else {
+        unreachable!();
+    };
+    assert_eq!(entry.id, "fixture-branch");
+    assert!(entry.resumable);
+    test.send(1, Command::SignOut);
+    test.wait(1, |e| matches!(e, Event::AgentSignedOut)).await;
 }
 
 #[tokio::test]
@@ -310,6 +354,7 @@ async fn restoration_replaces_cache_and_live_user_echo_is_deduplicated() {
             title: "Earlier".into(),
             resumable: true,
             native_codex: false,
+            local_title: false,
             messages: [oxide_ide::agents::events::Message {
                 sent_at: Some(1_765_123_200),
                 ..oxide_ide::agents::events::Message::new(Role::User, "Replay prompt".into(), None)

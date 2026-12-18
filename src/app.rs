@@ -2,7 +2,11 @@ use crate::{
     agents::{
         CodexMode,
         backend::{Attachment, Command, Launch},
+        changes::FileChange,
         codex::{allowed_during_turn, slash_command},
+        commands::{
+            AvailableCommands, editor_command, model_setting, resolve_editor_command, split_command,
+        },
         events::{AuthTerminal, Event, HistoryItem, Question, Update},
         install,
         manager::AgentManager,
@@ -43,6 +47,13 @@ pub enum Task {
     Git(Result<git::Status>),
     GitCommand(Result<String>),
     GitDiff(u64, Result<git::FileDiff>),
+    AgentReview(u64, Result<String>),
+    AgentChanges {
+        key: u64,
+        session: String,
+        turn: u64,
+        files: Vec<FileChange>,
+    },
     EditorMarks(u64, Arc<git::EditorBaseline>, Vec<git::ChangeMark>),
     Files(Vec<PathBuf>),
     Search(u64, Result<Vec<search::Hit>>),
@@ -114,11 +125,12 @@ pub enum Dialog {
         classification: &'static str,
         include_logs: bool,
     },
-    CodexReview {
+    SessionInfo(String),
+    AgentReview {
         key: u64,
         branch: Option<String>,
     },
-    CodexRename {
+    RenameConversation {
         key: u64,
         name: String,
     },
@@ -1158,7 +1170,7 @@ impl Ide {
         }
         let key = self.sequence();
         let mut conversation = Conversation::new(key, profile.clone(), entry.as_ref());
-        if entry.is_none() && profile == "codex" {
+        if entry.is_none() {
             conversation.draft.ide_context = self.new_draft.ide_context;
         }
         if send_draft {
@@ -1398,6 +1410,40 @@ impl Ide {
         }
     }
 
+    pub fn sign_out_agent(&mut self, key: u64) -> Result<()> {
+        let index = self.thread_index(key).context("Conversation was closed")?;
+        let thread = &self.conversations[index];
+        anyhow::ensure!(
+            thread.online
+                && !thread.signing_out
+                && thread.capabilities.as_ref().is_some_and(|caps| caps.logout),
+            "This agent does not offer sign-out here"
+        );
+        anyhow::ensure!(
+            !self
+                .conversations
+                .iter()
+                .any(|other| other.profile == thread.profile
+                    && (other.busy || other.signing_in || other.send_when_ready)),
+            "Finish the active conversation or sign-in before signing out"
+        );
+        self.manager.send(key, Command::SignOut)?;
+        self.conversations[index].signing_out = true;
+        Ok(())
+    }
+
+    pub fn cancel_agent_sign_in(&mut self, key: u64) {
+        self.tabs.retain(|tab| tab.auth != Some(key));
+        self.term = self.term.min(self.tabs.len().saturating_sub(1));
+        self.auth_reconnect.retain(|(thread, _)| *thread != key);
+        self.manager.close(key);
+        if let Some(index) = self.thread_index(key) {
+            let thread = &mut self.conversations[index];
+            thread.signing_in = false;
+            thread.send_when_ready = false;
+        }
+    }
+
     pub fn close_conversation(&mut self, key: u64) {
         let Some(index) = self.thread_index(key) else {
             return;
@@ -1480,6 +1526,8 @@ impl Ide {
             label,
             Some(key),
         )?);
+        self.conversations[index].signing_in = true;
+        self.conversations[index].error = None;
         self.term = self.tabs.len() - 1;
         self.focus_terminal = true;
         self.prefs.terminal = true;
@@ -1584,6 +1632,9 @@ impl Ide {
 
     pub fn submit(&mut self, key: u64) -> Result<()> {
         let index = self.thread_index(key).context("Choose a conversation")?;
+        if self.handle_editor_command(Some(key))? {
+            return Ok(());
+        }
         let thread = &self.conversations[index];
         let during_turn = thread.native_codex
             && slash_command(&thread.draft.prompt)
@@ -1602,13 +1653,13 @@ impl Ide {
             }
             if command == "review" && argument.is_empty() {
                 self.conversations[index].draft.prompt.clear();
-                self.show_dialog(Dialog::CodexReview { key, branch: None });
+                self.show_dialog(Dialog::AgentReview { key, branch: None });
                 return Ok(());
             }
             if command == "rename" && argument.is_empty() {
                 let name = self.conversations[index].title.clone();
                 self.conversations[index].draft.prompt.clear();
-                self.show_dialog(Dialog::CodexRename { key, name });
+                self.show_dialog(Dialog::RenameConversation { key, name });
                 return Ok(());
             }
             if command == "fork" && self.conversations.len() >= MAX_THREADS {
@@ -1644,9 +1695,8 @@ impl Ide {
             Vec::new()
         };
         if sends_attachments
-            && thread.native_codex
             && thread.draft.ide_context
-            && let Some(context) = self.codex_editor_context()
+            && let Some(context) = self.editor_context_attachment()
         {
             attachments.push(context);
         }
@@ -1664,6 +1714,201 @@ impl Ide {
         }
         thread.busy = true;
         thread.error = None;
+        Ok(())
+    }
+
+    pub(crate) fn handle_editor_command(&mut self, key: Option<u64>) -> Result<bool> {
+        if !self.draft_mut(key)?.prompt.trim_start().starts_with('/') {
+            return Ok(false);
+        }
+        let text = self.draft_mut(key)?.prompt.clone();
+        let Some((name, argument)) = split_command(&text) else {
+            return Ok(false);
+        };
+        let name = name.to_ascii_lowercase();
+        let thread = key
+            .and_then(|key| self.thread_index(key))
+            .map(|index| &self.conversations[index]);
+        let native = thread.map_or_else(|| self.codex_native(), |thread| thread.native_codex);
+        let profile = thread.map_or(self.agent.as_str(), |thread| thread.profile.as_str());
+        let Some(name) = (if native {
+            Some(name.as_str())
+        } else {
+            resolve_editor_command(profile, thread.map_or(&[], |thread| &thread.slash), &name)
+        }) else {
+            return Ok(false);
+        };
+        if name == "ide-context" {
+            let draft = self.draft_mut(key)?;
+            draft.ide_context = match argument.to_ascii_lowercase().as_str() {
+                "" => !draft.ide_context,
+                "on" => true,
+                "off" => false,
+                _ => bail!("Use /ide-context, /ide-context on, or /ide-context off"),
+            };
+            self.status = if draft.ide_context {
+                "IDE context on"
+            } else {
+                "IDE context off"
+            }
+            .into();
+        } else if native
+            || !editor_command(
+                name,
+                AvailableCommands {
+                    ready: thread.is_some_and(|thread| thread.ready),
+                    fork: thread
+                        .and_then(|thread| thread.capabilities.as_ref())
+                        .is_some_and(|caps| caps.fork),
+                },
+                thread.map_or(&[], |thread| &thread.settings),
+            )
+        {
+            return Ok(false);
+        } else if name == "status" {
+            anyhow::ensure!(argument.is_empty(), "Use /status without arguments");
+            let info = self.session_info(thread);
+            self.show_dialog(Dialog::SessionInfo(info));
+        } else {
+            let thread = thread.context("Start a conversation first")?;
+            anyhow::ensure!(!thread.busy, "Wait for the current turn to finish");
+            let key = thread.key;
+            match name {
+                "rename" if argument.is_empty() => {
+                    self.show_dialog(Dialog::RenameConversation {
+                        key,
+                        name: thread.title.clone(),
+                    });
+                }
+                "rename" => self.rename_conversation(key, argument)?,
+                "review" if argument.is_empty() => {
+                    self.show_dialog(Dialog::AgentReview { key, branch: None });
+                }
+                "review" => self.review_agent_changes(key, Some(argument))?,
+                "fork" => {
+                    anyhow::ensure!(argument.is_empty(), "Use /fork without arguments");
+                    anyhow::ensure!(
+                        self.conversations.len() < MAX_THREADS,
+                        "Close a conversation tab before branching this chat"
+                    );
+                    let index = self.thread_index(key).context("Conversation closed")?;
+                    self.manager.send(key, Command::Fork)?;
+                    self.conversations[index].busy = true;
+                }
+                _ => {
+                    let setting =
+                        model_setting(&thread.settings, name).context("Setting unavailable")?;
+                    if argument.is_empty() && name == "fast" && setting.current.is_boolean() {
+                        self.manager.send(
+                            key,
+                            Command::Setting {
+                                id: setting.id.clone(),
+                                value: serde_json::Value::Bool(setting.current != true),
+                            },
+                        )?;
+                    } else if argument.is_empty() {
+                        self.open_model_picker = Some(key);
+                    } else {
+                        let choice = setting
+                            .choices
+                            .iter()
+                            .find(|choice| {
+                                choice.label.eq_ignore_ascii_case(argument)
+                                    || choice
+                                        .value
+                                        .as_str()
+                                        .is_some_and(|value| value.eq_ignore_ascii_case(argument))
+                            })
+                            .context("Choose an option offered by this agent")?;
+                        self.manager.send(
+                            key,
+                            Command::Setting {
+                                id: setting.id.clone(),
+                                value: choice.value.clone(),
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
+        self.draft_mut(key)?.prompt.clear();
+        Ok(true)
+    }
+
+    fn session_info(&self, thread: Option<&Conversation>) -> String {
+        use std::fmt::Write as _;
+        let profile = thread.map_or(self.agent.as_str(), |thread| thread.profile.as_str());
+        let name = self
+            .config
+            .agents
+            .iter()
+            .find(|spec| spec.id == profile)
+            .map_or(profile, |spec| spec.name.as_str());
+        let mut info = name.to_owned();
+        if let Some(workspace) = &self.workspace {
+            let _ = write!(info, "\nWorkspace · {}", workspace.root.display());
+        }
+        if let Some(thread) = thread {
+            let connection = if thread.ready {
+                "Ready"
+            } else if thread.auth_required {
+                "Sign-in required"
+            } else if thread.online {
+                "Connecting"
+            } else {
+                "Disconnected"
+            };
+            let _ = write!(info, "\nConnection · {connection}");
+            if let Some(id) = &thread.session {
+                let _ = write!(info, "\nSession · {id}");
+            }
+            for setting in thread.settings.iter().filter(|setting| {
+                matches!(
+                    setting.category.as_str(),
+                    "model" | "mode" | "thought_level" | "speed"
+                )
+            }) {
+                if let Some(choice) = setting
+                    .choices
+                    .iter()
+                    .find(|choice| choice.value == setting.current)
+                {
+                    let _ = write!(info, "\n{} · {}", setting.label, choice.label);
+                }
+            }
+            if let Some(usage) = &thread.usage {
+                let _ = write!(info, "\nContext · {} / {} tokens", usage.used, usage.size);
+                if let Some((cost, unit)) = &usage.cost {
+                    let _ = write!(info, "\nSession cost · {cost} {unit}");
+                }
+            }
+        }
+        info
+    }
+
+    pub fn rename_conversation(&mut self, key: u64, name: &str) -> Result<()> {
+        let index = self.thread_index(key).context("Conversation was closed")?;
+        if self.conversations[index].native_codex {
+            return self.run_codex_command(key, format!("/rename {name}"));
+        }
+        self.conversations[index].title = crate::agents::session::conversation_title(name);
+        self.conversations[index].local_title = true;
+        self.cache_thread(index);
+        Ok(())
+    }
+
+    pub fn review_agent_changes(&mut self, key: u64, branch: Option<&str>) -> Result<()> {
+        let index = self.thread_index(key).context("Conversation was closed")?;
+        if self.conversations[index].native_codex {
+            let command = branch.map_or_else(|| "/review".into(), |name| format!("/review {name}"));
+            return self.run_codex_command(key, command);
+        }
+        let root = self.workspace()?.root.clone();
+        let branch = branch.map(str::to_owned);
+        self.job(
+            async move { Task::AgentReview(key, git::review_diff(&root, branch.as_deref()).await) },
+            false,
+        );
         Ok(())
     }
 
@@ -1691,7 +1936,7 @@ impl Ide {
         Ok(())
     }
 
-    fn codex_editor_context(&self) -> Option<Attachment> {
+    fn editor_context_attachment(&self) -> Option<Attachment> {
         use std::fmt::Write as _;
 
         let workspace = self.workspace.as_ref()?;
@@ -1870,6 +2115,19 @@ impl Ide {
             }
         }
         match event {
+            Event::AgentSignedOut => {
+                let profile = self.conversations[index].profile.clone();
+                for thread in self
+                    .conversations
+                    .iter_mut()
+                    .filter(|thread| !thread.native_codex && thread.profile == profile)
+                {
+                    self.manager.close(thread.key);
+                    thread.apply(Event::Disconnected(None));
+                    thread.apply(Event::SignInRequired);
+                }
+                self.status = format!("Signed out of {}", profile);
+            }
             Event::Notice(text) => self.status = text,
             Event::CodexGoal { objective, status } => {
                 self.conversations[index].busy = self.conversations[index].transcript.active;
@@ -1891,7 +2149,8 @@ impl Ide {
                     self.status = text;
                 }
             }
-            Event::CodexFork(entry) => {
+            Event::AgentFork(entry) => {
+                self.conversations[index].busy = false;
                 self.history.push_front(entry.clone());
                 self.trim_history();
                 self.schedule_save();
@@ -1942,6 +2201,9 @@ impl Ide {
             }
             event => {
                 let ready = matches!(event, Event::Ready { .. });
+                let finished_sign_in = ready
+                    && (self.conversations[index].auth_required
+                        || self.conversations[index].signing_in);
                 let cache = matches!(
                     event,
                     Event::Ready { .. }
@@ -1955,7 +2217,40 @@ impl Ide {
                 if matches!(event, Event::Disconnected(_) | Event::PromptFinished(_)) {
                     self.questions.retain(|question| question.key != key);
                 }
+                if matches!(event, Event::PromptFinished(_))
+                    && !self.conversations[index].native_codex
+                    && let Some(workspace) = self.workspace.clone()
+                    && let Some(session) = self.conversations[index].session.clone()
+                {
+                    let thread = &self.conversations[index];
+                    let turn = thread.transcript.turn;
+                    let edits = thread.reported_edits(&workspace);
+                    if !edits.is_empty() {
+                        self.job(
+                            async move {
+                                let files = tokio::task::spawn_blocking(move || {
+                                    edits
+                                        .into_iter()
+                                        .filter_map(|edit| edit.verify(&workspace))
+                                        .collect()
+                                })
+                                .await
+                                .unwrap_or_default();
+                                Task::AgentChanges {
+                                    key,
+                                    session,
+                                    turn,
+                                    files,
+                                }
+                            },
+                            false,
+                        );
+                    }
+                }
                 self.conversations[index].apply(event);
+                if finished_sign_in && self.thread == Some(key) {
+                    self.focus_prompt = true;
+                }
                 if ready && std::mem::take(&mut self.conversations[index].send_when_ready) {
                     let result = self.submit(key);
                     if let Err(error) = &result {
@@ -2084,6 +2379,36 @@ impl Ide {
                     }
                 }
             }
+            Task::AgentReview(key, diff) => {
+                let result = diff.and_then(|diff| {
+                    let index = self.thread_index(key).context("Conversation was closed")?;
+                    let thread = &mut self.conversations[index];
+                    anyhow::ensure!(thread.ready && !thread.busy && !thread.signing_out, "Wait for the agent to be ready");
+                    self.manager.send(key, Command::Prompt {
+                        text: "Review the selected Git changes. Report findings with file references. Do not modify files.".into(),
+                        attachments: vec![Attachment::Text { label: "Git diff".into(), path: None, text: diff }],
+                    })?;
+                    thread.busy = true;
+                    thread.error = None;
+                    Ok(())
+                });
+                self.report(result);
+            }
+            Task::AgentChanges {
+                key,
+                session,
+                turn,
+                files,
+            } => {
+                if let Some(index) = self.thread_index(key) {
+                    let thread = &mut self.conversations[index];
+                    if thread.session.as_deref() == Some(session.as_str())
+                        && thread.transcript.turn >= turn
+                    {
+                        thread.record_reported_edits(turn, files);
+                    }
+                }
+            }
             Task::Files(files) => self.files = Some(files),
             Task::Search(id, result) => {
                 if id == self.search_id {
@@ -2207,7 +2532,10 @@ impl Ide {
                     .push((key, Instant::now() + Duration::from_millis(300)));
                 self.ctx.request_repaint_after(Duration::from_millis(300));
             } else {
-                self.fail("Agent login command did not succeed");
+                if let Some(index) = self.thread_index(key) {
+                    self.conversations[index].signing_in = false;
+                    self.conversations[index].error = Some("Agent login did not complete".into());
+                }
             }
         }
         let now = Instant::now();

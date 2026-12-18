@@ -469,7 +469,11 @@ impl Ide {
                         keep = false;
                     }
                 }
-                Dialog::CodexReview { key, branch } => {
+                Dialog::SessionInfo(text) => {
+                    ui.heading("Agent session");
+                    ui.label(text.as_str());
+                }
+                Dialog::AgentReview { key, branch } => {
                     ui.heading("Code review");
                     ui.horizontal_wrapped(|ui| {
                         if ui.selectable_label(branch.is_none(), "Uncommitted changes").clicked() {
@@ -496,20 +500,19 @@ impl Ide {
                         }
                     }
                     if ui.add_enabled(branch.as_deref().is_none_or(|name| !name.trim().is_empty()), Button::new("Start review")).clicked() {
-                        let command = branch.as_deref().map_or_else(|| "/review".into(), |name| format!("/review {}", name.trim()));
-                        let result = self.run_codex_command(*key, command);
+                        let result = self.review_agent_changes(*key, branch.as_deref().map(str::trim));
                         keep = result.is_err();
                         self.report(result);
                     }
                 }
-                Dialog::CodexRename { key, name } => {
+                Dialog::RenameConversation { key, name } => {
                     ui.heading("Rename conversation");
                     let response = ui.add(TextEdit::singleline(name).char_limit(160).desired_width(f32::INFINITY));
                     if focus { response.request_focus(); }
                     let enter = response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
                     let valid = !name.trim().is_empty();
                     if (ui.add_enabled(valid, Button::new("Rename")).clicked() || enter) && valid {
-                        let result = self.run_codex_command(*key, format!("/rename {}", name.trim()));
+                        let result = self.rename_conversation(*key, name.trim());
                         keep = result.is_err();
                         self.report(result);
                     }

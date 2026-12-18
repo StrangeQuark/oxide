@@ -4,6 +4,10 @@ use crate::{
         backend::{Attachment, Command},
         changes::TurnChanges,
         codex::{SLASH_COMMANDS, allowed_during_turn, slash_command},
+        commands::{
+            AvailableCommands, EDITOR_COMMANDS, editor_aliases, editor_command, model_category,
+            model_setting, provider_owns, resolve_editor_command, split_command,
+        },
         events::{HistoryItem, Message, MessagePhase, Role, Setting},
         session::{Conversation, NEW_CONVERSATION},
     },
@@ -50,17 +54,73 @@ fn slash_suggestion(name: &str, description: &str) -> egui::Suggestion {
         .description(description.to_owned())
 }
 
-fn native_commands(
+fn command_suggestions(
     query: &egui::CompletionQuery<'_>,
     settings: &[Setting],
     busy: bool,
+    native: bool,
+    available: AvailableCommands,
+    advertised: &[(String, String)],
+    profile: &str,
 ) -> Vec<egui::Suggestion> {
     if let Some(prefix) = slash_prefix(query) {
         let prefix = prefix.to_ascii_lowercase();
-        return SLASH_COMMANDS
+        if native {
+            return SLASH_COMMANDS
+                .iter()
+                .filter(|(name, _)| {
+                    name.starts_with(&prefix) && (!busy || allowed_during_turn(name))
+                })
+                .map(|(name, description)| slash_suggestion(name, description))
+                .collect();
+        }
+        if busy {
+            let status = if provider_owns(advertised, "status") {
+                "oxide:status"
+            } else {
+                "status"
+            };
+            return status
+                .starts_with(&prefix)
+                .then(|| slash_suggestion(status, "Show session details"))
+                .into_iter()
+                .collect();
+        }
+        let matches = |name: &str| name.to_ascii_lowercase().starts_with(&prefix);
+        return EDITOR_COMMANDS
             .iter()
-            .filter(|(name, _)| name.starts_with(&prefix) && (!busy || allowed_during_turn(name)))
-            .map(|(name, description)| slash_suggestion(name, description))
+            .filter_map(|(name, description)| {
+                if !editor_command(name, available, settings) {
+                    return None;
+                }
+                if provider_owns(advertised, name) {
+                    let qualified = format!("oxide:{name}");
+                    matches(&qualified).then(|| slash_suggestion(&qualified, description))
+                } else {
+                    matches(name).then(|| slash_suggestion(name, description))
+                }
+            })
+            .chain(
+                editor_aliases(profile)
+                    .iter()
+                    .filter_map(|(alias, target)| {
+                        if !matches(alias)
+                            || !editor_command(target, available, settings)
+                            || provider_owns(advertised, alias)
+                        {
+                            return None;
+                        }
+                        let (_, description) =
+                            EDITOR_COMMANDS.iter().find(|(name, _)| name == target)?;
+                        Some(slash_suggestion(alias, description))
+                    }),
+            )
+            .chain(
+                advertised
+                    .iter()
+                    .filter(|(name, _)| matches(name))
+                    .map(|(name, description)| slash_suggestion(name, description)),
+            )
             .collect();
     }
     if busy {
@@ -72,15 +132,15 @@ fn native_commands(
     if argument.trim_start() != query.word {
         return Vec::new();
     }
-    let setting = match command.to_ascii_lowercase().as_str() {
-        "/model" => "model",
-        "/reasoning" => "thought_level",
-        _ => return Vec::new(),
+    let Some(command) = command.strip_prefix('/') else {
+        return Vec::new();
+    };
+    let command = command.to_ascii_lowercase();
+    let Some(command) = resolve_editor_command(profile, advertised, &command) else {
+        return Vec::new();
     };
     let prefix = query.word.to_ascii_lowercase();
-    settings
-        .iter()
-        .find(|item| item.id == setting)
+    model_setting(settings, command)
         .into_iter()
         .flat_map(|item| &item.choices)
         .filter_map(|choice| {
@@ -102,6 +162,7 @@ impl Ide {
         let mut start = false;
         let mut native = false;
         let mut needs_codex_account = false;
+        let mut connecting = None;
         ui.horizontal(|ui| {
             let name = self
                 .config
@@ -132,7 +193,20 @@ impl Ide {
             }
             native = self.codex_native();
             needs_codex_account = native && !matches!(self.codex_account, CodexAccount::Ready);
-            if needs_codex_account {
+            connecting = self
+                .thread
+                .and_then(|key| self.thread_index(key))
+                .filter(|&index| {
+                    let thread = &self.conversations[index];
+                    !thread.native_codex
+                        && (thread.auth_required
+                            || thread.signing_in
+                            || thread.signing_out
+                            || (thread.online
+                                && !thread.ready
+                                && (thread.error.is_none() || !thread.auth.is_empty())))
+                });
+            if needs_codex_account || connecting.is_some() {
                 return;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -152,6 +226,28 @@ impl Ide {
                     self.report(result);
                     needs_codex_account = self.codex_account_needed();
                 }
+                if !native
+                    && let Some(key) = self.thread
+                    && let Some(thread) = self
+                        .thread_index(key)
+                        .and_then(|index| self.conversations.get(index))
+                    && thread.online
+                    && thread.ready
+                    && thread.capabilities.as_ref().is_some_and(|caps| caps.logout)
+                    && ui
+                        .add_enabled(
+                            !thread.signing_out
+                                && !self.conversations.iter().any(|other| {
+                                    other.profile == thread.profile
+                                        && (other.busy || other.signing_in || other.send_when_ready)
+                                }),
+                            Button::new("Sign out"),
+                        )
+                        .clicked()
+                {
+                    let result = self.sign_out_agent(key);
+                    self.report(result);
+                }
                 if ui.selectable_label(self.history_open, "History").clicked() {
                     self.history_open = !self.history_open;
                 }
@@ -163,6 +259,13 @@ impl Ide {
         if needs_codex_account {
             ui.separator();
             self.codex_account_panel(ui);
+            return;
+        }
+        if let Some(index) = connecting {
+            ui.separator();
+            if let Some(action) = self.agent_connection_panel(ui, index) {
+                self.apply_assistant_action(self.thread, action);
+            }
             return;
         }
         if start {
@@ -257,6 +360,13 @@ impl Ide {
         let ready = thread.as_ref().is_none_or(|thread| thread.ready);
         let online = thread.as_ref().is_none_or(|thread| thread.online);
         let busy = thread.as_ref().is_some_and(|thread| thread.busy);
+        let available = AvailableCommands {
+            ready: key.is_some() && ready,
+            fork: thread
+                .as_ref()
+                .and_then(|thread| thread.capabilities.as_ref())
+                .is_some_and(|caps| caps.fork),
+        };
         let queued = thread.as_ref().is_some_and(|thread| thread.send_when_ready);
         let auth_required = thread.as_ref().is_some_and(|thread| thread.auth_required);
         let image = thread
@@ -319,16 +429,7 @@ impl Ide {
                         if queued {
                             return Vec::new();
                         }
-                        if native {
-                            return native_commands(query, settings, busy);
-                        }
-                        if !busy && let Some(prefix) = slash_prefix(query) {
-                            return slash.iter()
-                                .filter(|(name, _)| name.starts_with(prefix))
-                                .map(|(name, description)| slash_suggestion(name, description))
-                                .collect();
-                        }
-                        Vec::new()
+                        command_suggestions(query, settings, busy, native, available, slash, &self.agent)
                     })
                 }).inner;
                 let response = completion.text_edit.response;
@@ -336,9 +437,15 @@ impl Ide {
                     response.request_focus();
                 }
                 let text = draft.prompt.trim();
-                let during_turn = native && slash_command(text).is_some_and(|(command, _)| allowed_during_turn(command));
+                let during_turn = if native {
+                    slash_command(text).is_some_and(|(command, _)| allowed_during_turn(command))
+                } else {
+                    split_command(text).is_some_and(|(command, _)| {
+                        resolve_editor_command(&self.agent, slash, &command.to_ascii_lowercase()) == Some("status")
+                    })
+                };
                 let send_enabled = ready && (!busy || during_turn) && !queued
-                    && !text.is_empty() && (text != "/" || (!native && slash.is_empty()));
+                    && !text.is_empty() && text != "/";
                 let accepted_command = native && !completing_with_tab
                     && completion.accepted.is_some() && slash_command(text).is_some();
                 let enter = response.has_focus() && ui.input_mut(|input| {
@@ -404,12 +511,12 @@ impl Ide {
                     }
 
                     if ready && let Some(key) = key {
-                        if native && let Some(setting_action) = model_picker(ui, settings, !busy, open_model_picker) {
+                        if let Some(setting_action) = model_picker(ui, key, settings, !busy, open_model_picker) {
                             action = Some(setting_action);
                         }
                         for setting in settings.iter().rev().filter(|setting| {
-                            !native || (!matches!(setting.category.as_str(), "model" | "thought_level")
-                                && !matches!(setting.id.as_str(), "fast" | "plan"))
+                            !matches!(model_category(setting), "model" | "thought_level" | "speed" | "model_config")
+                                && (!native || setting.id != "plan")
                         }) {
                             if let Some(setting_action) = setting_picker(ui, key, setting, !busy) {
                                 action = Some(setting_action);
@@ -486,7 +593,7 @@ impl Ide {
                 let result = self.connect(key);
                 self.report(result);
             }
-            (Some(key), Action::CancelSignIn) => self.manager.close(key),
+            (Some(key), Action::CancelSignIn) => self.cancel_agent_sign_in(key),
             (Some(key), Action::Auth(id)) => self.authenticate_agent(key, id),
             (Some(key), Action::TerminalAuth(method)) => {
                 self.show_dialog(Dialog::Auth { key, method })
@@ -503,34 +610,62 @@ impl Ide {
     }
 
     fn send_from_composer(&mut self, key: Option<u64>) -> anyhow::Result<()> {
-        let native = key.and_then(|key| self.thread_index(key)).map_or_else(
-            || self.codex_native(),
-            |index| self.conversations[index].native_codex,
-        );
-        if native
-            && let Some(("ide-context", argument)) = slash_command(&self.draft_mut(key)?.prompt)
-        {
-            let enabled = match argument.to_ascii_lowercase().as_str() {
-                "" => !self.draft_mut(key)?.ide_context,
-                "on" => true,
-                "off" => false,
-                _ => anyhow::bail!("Usage is /ide-context, /ide-context on, or /ide-context off"),
-            };
-            let draft = self.draft_mut(key)?;
-            draft.ide_context = enabled;
-            draft.prompt.clear();
-            self.status = if enabled {
-                "IDE context on"
-            } else {
-                "IDE context off"
-            }
-            .into();
-            return Ok(());
-        }
         match key {
             Some(key) => self.submit(key),
+            None if self.handle_editor_command(None)? => Ok(()),
             None => self.send_new_conversation(),
         }
+    }
+
+    fn agent_connection_panel(&self, ui: &mut Ui, index: usize) -> Option<Action> {
+        let thread = &self.conversations[index];
+        let profile = self
+            .config
+            .agents
+            .iter()
+            .find(|agent| agent.id == thread.profile);
+        let name = profile.map_or(thread.profile.as_str(), |agent| agent.name.as_str());
+        ui.add_space(15.0);
+        ui.label(RichText::new(format!("Connect {name}")).strong().size(19.0));
+        if thread.signing_out {
+            ui.label("Signing out…");
+        } else if thread.signing_in {
+            ui.label("Waiting for sign-in…");
+            if ui.button("Cancel sign-in").clicked() {
+                return Some(Action::CancelSignIn);
+            }
+        } else if !thread.online {
+            if primary(ui, "Connect").clicked() {
+                return Some(Action::Connect);
+            }
+        } else if thread.auth_required || thread.error.is_some() {
+            if let Some(error) = &thread.error {
+                ui.colored_label(ui.visuals().warn_fg_color, error);
+            }
+            if thread.auth.is_empty()
+                && let Some(url) = profile.and_then(|agent| agent.documentation.as_ref())
+                && ui.link("Agent sign-in instructions").clicked()
+            {
+                return Some(Action::Link(url.clone()));
+            }
+            for method in &thread.auth {
+                if primary(ui, &method.label)
+                    .on_hover_text(&method.description)
+                    .clicked()
+                {
+                    return Some(match &method.terminal {
+                        Some(method) => Action::TerminalAuth(method.clone()),
+                        None => Action::Auth(method.id.clone()),
+                    });
+                }
+            }
+        } else {
+            ui.label("Checking connection…");
+            if ui.button("Cancel connection").clicked() {
+                return Some(Action::CancelSignIn);
+            }
+        }
+        None
     }
 
     fn codex_account_panel(&mut self, ui: &mut Ui) {
@@ -763,35 +898,6 @@ fn conversation_panel(
         };
         ui.colored_label(color, error);
     }
-    if !thread.native_codex
-        && thread.online
-        && !thread.signing_in
-        && (thread.auth_required || !thread.ready)
-    {
-        ui.horizontal_wrapped(|ui| {
-            for method in &thread.auth {
-                if ui
-                    .button(&method.label)
-                    .on_hover_text(&method.description)
-                    .clicked()
-                {
-                    *action = Some(match &method.terminal {
-                        Some(method) => Action::TerminalAuth(method.clone()),
-                        None => Action::Auth(method.id.clone()),
-                    });
-                }
-            }
-        });
-    }
-    if thread.signing_in {
-        ui.horizontal(|ui| {
-            ui.label("Waiting for sign-in…");
-            if ui.button("Cancel sign-in").clicked() {
-                *action = Some(Action::CancelSignIn);
-            }
-        });
-    }
-
     ScrollArea::vertical()
         .id_salt(("transcript", key))
         .auto_shrink([false, false])
@@ -1342,12 +1448,31 @@ fn setting_label(setting: &Setting) -> &str {
         .map_or(setting.label.as_str(), |choice| choice.label.as_str())
 }
 
-fn model_picker(ui: &mut Ui, settings: &[Setting], enabled: bool, open: bool) -> Option<Action> {
-    let find = |category| settings.iter().find(|setting| setting.category == category);
-    let model = find("model");
-    let effort = find("thought_level");
-    let fast = settings.iter().find(|setting| setting.id == "fast");
-    if model.is_none() && effort.is_none() && fast.is_none() {
+fn model_picker(
+    ui: &mut Ui,
+    key: u64,
+    settings: &[Setting],
+    enabled: bool,
+    open: bool,
+) -> Option<Action> {
+    let model = model_setting(settings, "model");
+    let effort = model_setting(settings, "reasoning");
+    let speed = model_setting(settings, "fast");
+    let extra = |setting: &&Setting| {
+        model_category(setting) == "model_config"
+            || (matches!(model_category(setting), "model" | "thought_level" | "speed")
+                && [model, effort, speed]
+                    .into_iter()
+                    .flatten()
+                    .all(|primary| primary.id != setting.id))
+    };
+    if model.is_none()
+        && effort.is_none()
+        && speed.is_none()
+        && !settings
+            .iter()
+            .any(|setting| model_category(setting) == "model_config")
+    {
         return None;
     }
     let label = match (model, effort) {
@@ -1357,11 +1482,12 @@ fn model_picker(ui: &mut Ui, settings: &[Setting], enabled: bool, open: bool) ->
         (Some(setting), None) | (None, Some(setting)) => setting_label(setting).to_owned(),
         _ => "Model".into(),
     };
-    let fast_enabled = fast.is_some_and(|setting| setting.current == true);
-    let label = if fast_enabled {
-        format!("{label} · Fast")
-    } else {
-        label
+    let label = match speed {
+        Some(setting) if setting.current == true => format!("{label} · Fast"),
+        Some(setting) if setting.current.is_string() => {
+            format!("{label} · {}", setting_label(setting))
+        }
+        _ => label,
     };
     if ui.available_size_before_wrap().x < 175.0 {
         ui.end_row();
@@ -1418,17 +1544,25 @@ fn model_picker(ui: &mut Ui, settings: &[Setting], enabled: bool, open: bool) ->
                     }
                 });
             }
-            if let Some(fast) = fast {
-                ui.separator();
-                if ui
-                    .selectable_label(fast_enabled, &fast.label)
-                    .on_hover_text(&fast.description)
-                    .clicked()
-                {
-                    action = Some(Action::Setting(
-                        fast.id.clone(),
-                        serde_json::json!(!fast_enabled),
-                    ));
+            if let Some(speed) = speed {
+                if model.is_some() || effort.is_some() {
+                    ui.separator();
+                }
+                if let Some(fast) = speed.current.as_bool() {
+                    if ui
+                        .selectable_label(fast, &speed.label)
+                        .on_hover_text(&speed.description)
+                        .clicked()
+                    {
+                        action = Some(Action::Setting(speed.id.clone(), Value::Bool(!fast)));
+                    }
+                } else if let Some(choice) = setting_picker(ui, key, speed, true) {
+                    action = Some(choice);
+                }
+            }
+            for setting in settings.iter().filter(extra) {
+                if let Some(choice) = setting_picker(ui, key, setting, true) {
+                    action = Some(choice);
                 }
             }
             action

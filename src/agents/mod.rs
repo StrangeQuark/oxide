@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod changes;
 pub(crate) mod codex;
+pub(crate) mod commands;
 pub use codex::CodexMode;
 pub mod events;
 pub mod install;

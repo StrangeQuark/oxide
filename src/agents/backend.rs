@@ -32,6 +32,8 @@ pub enum Command {
         include_logs: bool,
     },
     Authenticate(String),
+    SignOut,
+    Fork,
     Setting {
         id: String,
         value: serde_json::Value,

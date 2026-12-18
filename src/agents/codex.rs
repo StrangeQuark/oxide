@@ -623,6 +623,8 @@ async fn drive(
                 delete: false,
                 image: true,
                 embedded: false,
+                logout: false,
+                fork: true,
             },
             auth: vec![Auth {
                 id: "chatgpt".into(),
@@ -1055,6 +1057,7 @@ async fn history(wire: &mut Wire, launch: &Launch, cursor: Option<String>) -> Re
                         .unwrap_or("Codex conversation"),
                 ),
                 native_codex: true,
+                local_title: false,
                 resumable: true,
                 messages: Default::default(),
             })

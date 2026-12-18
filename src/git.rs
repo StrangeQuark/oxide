@@ -326,6 +326,29 @@ async fn run(root: &Path, args: &[OsString], limit: usize, timeout: u64) -> Resu
     Ok(output.stdout)
 }
 
+pub(crate) async fn review_diff(root: &Path, branch: Option<&str>) -> Result<String> {
+    const LIMIT: usize = 32 * 1024;
+    let args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--submodule=short",
+    ];
+    let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let base = branch.map_or_else(
+        || "HEAD".to_owned(),
+        |name| format!("refs/heads/{name}...HEAD"),
+    );
+    args.extend([base.into(), "--".into(), ".".into()]);
+    let patch = run(root, &args, LIMIT, 10).await?;
+    let patch = String::from_utf8_lossy(&patch);
+    if patch.trim().is_empty() {
+        bail!("There are no changes to review");
+    }
+    Ok(patch.into_owned())
+}
+
 pub async fn status(root: &Path) -> Result<Status> {
     let probe = process::capture(
         command(root).args(["rev-parse", "--show-toplevel"]),
