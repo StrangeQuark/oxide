@@ -1219,7 +1219,10 @@ impl Ide {
         ) {
             Ok(resolved) => resolved,
             Err(error) => {
-                if install::for_profile(&self.config, &profile).is_some() && native != Some(false) {
+                if install::for_profile(&self.config, &profile).is_some_and(|package| {
+                    native != Some(false)
+                        || package.needs_runtime(&install::managed_root(&self.locations))
+                }) {
                     self.show_dialog(Dialog::InstallAgent(profile));
                 } else {
                     self.conversations[index].error = Some(error.to_string());
@@ -1311,7 +1314,7 @@ impl Ide {
             self.job(
                 async move {
                     Task::AgentUpdates(
-                        install::updates::check(installed, CancellationToken::new()).await,
+                        install::updates::check(&root, installed, CancellationToken::new()).await,
                     )
                 },
                 true,
@@ -1324,12 +1327,13 @@ impl Ide {
         let Some(installed) = installed else {
             return Some(package.release());
         };
+        let root = install::managed_root(&self.locations);
         if let Some(release) = self.agent_updates.get(id)
-            && install::updates::is_newer(&release.version, installed)
+            && release.applies_to(&root, installed)
         {
             return Some(release.clone());
         }
-        install::updates::is_newer(package.version, installed).then(|| package.release())
+        package.catalog_update(&root, installed)
     }
 
     pub fn change_managed_agent(&mut self, id: &str, remove: bool) -> Result<()> {
@@ -1355,6 +1359,13 @@ impl Ide {
         let total = release
             .as_ref()
             .and_then(|release| release.download_size(&root));
+        let reconnect = !remove
+            && (installed.is_none()
+                || (package.needs_runtime(&root)
+                    && self
+                        .thread
+                        .and_then(|key| self.thread_index(key))
+                        .is_some_and(|index| self.conversations[index].profile == id)));
         let cancel = CancellationToken::new();
         self.agent_setup_error = None;
         self.agent_operation = Some(AgentOperation {
@@ -1364,7 +1375,7 @@ impl Ide {
             cancel: cancel.clone(),
             removing: remove,
             replacing: installed.is_some(),
-            connect_at: (!remove && installed.is_none()).then_some(self.generation),
+            connect_at: reconnect.then_some(self.generation),
         });
         let ctx = self.ctx.clone();
         self.job(
@@ -1903,10 +1914,10 @@ impl Ide {
             let command = branch.map_or_else(|| "/review".into(), |name| format!("/review {name}"));
             return self.run_codex_command(key, command);
         }
-        let root = self.workspace()?.root.clone();
+        let workspace = self.workspace()?.clone();
         let branch = branch.map(str::to_owned);
         self.job(
-            async move { Task::AgentReview(key, git::review_diff(&root, branch.as_deref()).await) },
+            async move { Task::AgentReview(key, git::review_diff(workspace, branch.as_deref()).await) },
             false,
         );
         Ok(())
@@ -2270,9 +2281,11 @@ impl Ide {
             Task::AgentUpdates(releases) => {
                 let root = install::managed_root(&self.locations);
                 for release in releases {
-                    if release.package.installed(&root).is_some_and(|record| {
-                        install::updates::is_newer(&release.version, &record.version)
-                    }) {
+                    if release
+                        .package
+                        .installed(&root)
+                        .is_some_and(|record| release.applies_to(&root, &record.version))
+                    {
                         self.agent_updates
                             .insert(release.package.id.into(), release);
                     }

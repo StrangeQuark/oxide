@@ -1,9 +1,9 @@
-use super::{Asset, Package, Release, command};
+use super::{Asset, NODE_VERSION, Package, Release, command};
 use crate::process;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::{borrow::Cow, time::Duration};
+use std::{borrow::Cow, path::Path, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 fn stable_version(value: &str) -> Option<[u32; 3]> {
@@ -29,6 +29,7 @@ pub fn is_newer(candidate: &str, installed: &str) -> bool {
 }
 
 pub async fn check(
+    root: &Path,
     installed: Vec<(&'static Package, String)>,
     cancel: CancellationToken,
 ) -> Vec<Release> {
@@ -60,7 +61,7 @@ pub async fn check(
             upstream
                 .ok()
                 .flatten()
-                .or_else(|| is_newer(package.version, &version).then(|| package.release()))
+                .or_else(|| package.catalog_update(root, &version))
         }
     });
     futures::future::join_all(candidates)
@@ -231,7 +232,8 @@ async fn gemini(
     ensure!(
         node.and_then(|value| stable_version(value)
             .or_else(|| value.parse::<u32>().ok().map(|major| [major, 0, 0])))
-            .is_some_and(|minimum| minimum <= [24, 23, 0]),
+            .zip(stable_version(NODE_VERSION))
+            .is_some_and(|(minimum, bundled)| minimum <= bundled),
         "Gemini CLI requires a different Node version"
     );
     let dependencies = &metadata["optionalDependencies"];

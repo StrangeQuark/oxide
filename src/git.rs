@@ -2,10 +2,11 @@ use crate::{
     process,
     workspace::{TEXT_LIMIT, Workspace},
 };
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use similar::{ChangeTag, DiffOp, DiffTag, TextDiff};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
+    fmt::Write as _,
     ops::Range,
     path::{Path, PathBuf},
     time::Duration,
@@ -326,8 +327,10 @@ async fn run(root: &Path, args: &[OsString], limit: usize, timeout: u64) -> Resu
     Ok(output.stdout)
 }
 
-pub(crate) async fn review_diff(root: &Path, branch: Option<&str>) -> Result<String> {
-    const LIMIT: usize = 32 * 1024;
+const REVIEW_LIMIT: usize = 32 * 1024;
+
+pub(crate) async fn review_diff(workspace: Workspace, branch: Option<&str>) -> Result<String> {
+    let root = &workspace.root;
     let args = [
         "diff",
         "--no-ext-diff",
@@ -336,17 +339,89 @@ pub(crate) async fn review_diff(root: &Path, branch: Option<&str>) -> Result<Str
         "--submodule=short",
     ];
     let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    let base = branch.map_or_else(
-        || "HEAD".to_owned(),
-        |name| format!("refs/heads/{name}...HEAD"),
-    );
+    let base = if let Some(name) = branch {
+        format!("refs/heads/{name}...HEAD")
+    } else {
+        let head = process::capture(
+            command(root).args(["rev-parse", "--verify", "--quiet", "HEAD"]),
+            1024,
+            Duration::from_secs(5),
+            CancellationToken::new(),
+        )
+        .await?;
+        if head.code == Some(1) {
+            let empty_tree = run(
+                root,
+                &["hash-object", "-t", "tree", "--stdin"].map(Into::into),
+                1024,
+                5,
+            )
+            .await?;
+            String::from_utf8(empty_tree)?.trim().to_owned()
+        } else {
+            "HEAD".to_owned()
+        }
+    };
     args.extend([base.into(), "--".into(), ".".into()]);
-    let patch = run(root, &args, LIMIT, 10).await?;
-    let patch = String::from_utf8_lossy(&patch);
-    if patch.trim().is_empty() {
-        bail!("There are no changes to review");
+    let patch = run(root, &args, REVIEW_LIMIT, 10).await?;
+    let mut patch = String::from_utf8_lossy(&patch).into_owned();
+    ensure!(
+        patch.len() <= REVIEW_LIMIT,
+        "Review exceeds the 32 KiB limit"
+    );
+    if branch.is_none() {
+        let paths = run(
+            root,
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ".",
+            ]
+            .map(Into::into),
+            REVIEW_LIMIT,
+            5,
+        )
+        .await?;
+        patch = tokio::task::spawn_blocking(move || untracked_review(&workspace, &paths, patch))
+            .await??;
     }
-    Ok(patch.into_owned())
+    ensure!(!patch.trim().is_empty(), "There are no changes to review");
+    Ok(patch)
+}
+
+fn untracked_review(workspace: &Workspace, paths: &[u8], mut patch: String) -> Result<String> {
+    for path in paths
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        #[cfg(unix)]
+        let relative = {
+            use std::os::unix::ffi::OsStrExt;
+            OsStr::from_bytes(path)
+        };
+        #[cfg(not(unix))]
+        let relative = OsStr::new(std::str::from_utf8(path)?);
+        let file = workspace.root.join(relative);
+        if workspace.agent_path(&file, false).is_err() {
+            continue;
+        }
+        let remaining = REVIEW_LIMIT.saturating_sub(patch.len());
+        let _ = writeln!(patch, "\nNew untracked file {relative:?}");
+        match workspace.read(&file, remaining) {
+            Ok(text) => patch.push_str(&unified_diff("", &text)),
+            Err(error) => {
+                let _ = writeln!(patch, "File contents unavailable: {error:#}");
+            }
+        }
+        ensure!(
+            patch.len() <= REVIEW_LIMIT,
+            "Review exceeds the 32 KiB limit"
+        );
+    }
+    Ok(patch)
 }
 
 pub async fn status(root: &Path) -> Result<Status> {
@@ -582,6 +657,39 @@ fn patch_line(line: &str) -> (ChangeTag, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn workspace_review_includes_untracked_files_without_staging_them() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let workspace = Workspace::open(folder.path())?;
+        let root = &workspace.root;
+        run(root, &["init"].map(Into::into), 32768, 5).await?;
+        std::fs::write(root.join(".git/info/exclude"), "ignored.txt\n")?;
+
+        workspace.atomic_write(&root.join("new file.txt"), "new code\n", true)?;
+        workspace.atomic_write(&root.join(".env"), "private fixture\n", true)?;
+        workspace.atomic_write(&root.join("ignored.txt"), "ignored fixture\n", true)?;
+        let patch = review_diff(workspace.clone(), None).await?;
+        assert!(patch.contains("new file.txt") && patch.contains("+new code"));
+        assert!(!patch.contains(".env") && !patch.contains("private fixture"));
+        assert!(!patch.contains("ignored.txt"));
+
+        let tracked = root.join("staged.txt");
+        workspace.atomic_write(&tracked, "index version\n", true)?;
+        Operation::Stage(tracked.clone()).execute(root).await?;
+        workspace.atomic_write(&tracked, "worktree version\n", false)?;
+        let patch = review_diff(workspace.clone(), None).await?;
+        assert!(patch.contains("+worktree version") && patch.contains("+new code"));
+        assert!(!patch.contains("index version"));
+        assert!(
+            status(root)
+                .await?
+                .changes
+                .iter()
+                .any(|change| { change.path == root.join("new file.txt") && change.index == '?' })
+        );
+        Ok(())
+    }
 
     #[test]
     fn side_by_side_rows_align_changes_and_preserve_hunk_line_numbers() {
