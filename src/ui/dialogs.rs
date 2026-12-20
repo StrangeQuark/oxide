@@ -69,12 +69,16 @@ impl Ide {
                     for spec in &self.config.agents {
                         let Some(release) = self.agent_updates.get(&spec.id) else { continue; };
                         let Some(installed) = release.package.installed(&root) else { continue; };
-                        if !install::updates::is_newer(&release.version, &installed.version) { continue; }
+                        if !release.applies_to(&root, &installed.version) { continue; }
                         available = true;
                         ui.separator();
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(&spec.name);
-                            ui.label(format!("{} to {}", installed.version, release.version));
+                            if release.runtime_only() {
+                                ui.label(format!("Node {} security update", install::NODE_VERSION));
+                            } else {
+                                ui.label(format!("{} to {}", installed.version, release.version));
+                            }
                             if let Some(bytes) = release.download_size(&root) {
                                 ui.weak(format!("{:.1} MB download", bytes as f64 / 1e6));
                             }
@@ -176,11 +180,15 @@ impl Ide {
                     let installed = install::for_profile(&self.config, id).and_then(|package| package.installed(&root));
                     ui.heading(if installed.is_some() { "Update agent" } else { "Install agent" });
                     if let Some(release) = self.agent_release(id, installed.as_ref().map(|record| record.version.as_str())) {
-                        ui.label(format!("{} {}", id, release.version));
+                        if release.runtime_only() {
+                            ui.label(format!("Gemini Node {} security update", install::NODE_VERSION));
+                        } else {
+                            ui.label(format!("{} {}", id, release.version));
+                        }
                         if let Some(total) = release.download_size(&root) { ui.weak(format!("{:.1} MB download", total as f64 / 1e6)); }
                         ui.label("Oxide will verify each upstream download and install it for this user.");
                         if release.package.node {
-                            ui.label("Gemini uses a private Node runtime managed by Oxide.");
+                            ui.label(format!("Gemini uses a private Node {} runtime managed by Oxide.", install::NODE_VERSION));
                         }
                         egui::CollapsingHeader::new("Download sources and commands").show(ui, |ui| {
                             ScrollArea::vertical().max_height(300.0).show(ui, |ui| {

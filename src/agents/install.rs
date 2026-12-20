@@ -65,12 +65,15 @@ pub struct Package {
     pub node: bool,
 }
 
+pub(crate) const NODE_VERSION: &str = "24.24.0";
+const PREVIOUS_NODE_DIR: &str = "node-24.23.0";
+
 const NODE: Asset = Asset {
-    url: Cow::Borrowed("https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-x64.tar.xz"),
+    url: Cow::Borrowed("https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.xz"),
     digest: Some(Cow::Borrowed(
-        "2fc22187ff0f84142061112bb34fa8e1f5161172f0735b8aa98ba45917fa2369",
+        "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17",
     )),
-    bytes: Some(32_290_768),
+    bytes: Some(32_331_820),
     dir: "",
     strip: "1",
 };
@@ -78,52 +81,52 @@ const NODE: Asset = Asset {
 const PACKAGES: &[Package] = &[
     Package {
         id: "codex",
-        version: "0.174.0",
+        version: "0.179.0",
         executable: "bin/codex-app-server",
         node: false,
         assets: &[Asset {
             url: Cow::Borrowed(
-                "https://github.com/openai/codex/releases/download/rust-v0.174.0/codex-app-server-package-x86_64-unknown-linux-musl.tar.zst",
+                "https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-app-server-package-x86_64-unknown-linux-musl.tar.zst",
             ),
             digest: Some(Cow::Borrowed(
-                "1c0929d0ec635802e110870cc79e781146bc9e3b0c1232e5d0c2bd8b2859e9d8",
+                "1b2a7c1d1d4bec09425691d9bf3aaf5f44e81d712f599fd333264fe03a2ef6ca",
             )),
-            bytes: Some(105_727_548),
+            bytes: Some(110_214_709),
             dir: "",
             strip: "0",
         }],
     },
     Package {
         id: "claude",
-        version: "0.115.0",
+        version: "0.118.1",
         executable: "claude-agent-acp",
         node: false,
         assets: &[Asset {
             url: Cow::Borrowed(
-                "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-linux-x64.tar.gz",
+                "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.118.1/claude-agent-acp-linux-x64.tar.gz",
             ),
             digest: Some(Cow::Borrowed(
-                "1548a88e466df76b3db429c3da0cb68fd39148ad55a5e8d857a20ab809076a81",
+                "803c87cf98d0b4e2b2ac14bf7d29b8c95618df77f6be6bf6b6d1170ec6b568d3",
             )),
-            bytes: Some(240_836_909),
+            bytes: Some(208_881_296),
             dir: "",
             strip: "0",
         }],
     },
     Package {
         id: "gemini",
-        version: "0.72.0",
+        version: "0.74.1",
         executable: "bundle/gemini.js",
         node: true,
         assets: &[
             Asset {
                 url: Cow::Borrowed(
-                    "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.72.0.tgz",
+                    "https://registry.npmjs.org/@google/gemini-cli/-/gemini-cli-0.74.1.tgz",
                 ),
                 digest: Some(Cow::Borrowed(
-                    "c4f9b1446af902eaf8fcaaeef2a74b358c695e073af147077908aee0ab7de87a87fb948c537d8d0faead642b604e461e082dae2ab18fe8ccc87a93a4ff2979c3",
+                    "41e044b53faa87fd67aaff8cc55ea01a518dce2b49d17e41d9ccbbeef980cf7e6f95cc316181ae6b51fb2ac4a7dfc314b0471e2fb22a57b3a4fe482801bfd926",
                 )),
-                bytes: Some(20_922_816),
+                bytes: Some(25_074_423),
                 dir: "",
                 strip: "1",
             },
@@ -153,34 +156,34 @@ const PACKAGES: &[Package] = &[
     },
     Package {
         id: "grok",
-        version: "2.0.13",
+        version: "2.0.25",
         executable: "grok",
         node: false,
         assets: &[Asset {
             url: Cow::Borrowed(
-                "https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/agent-host-2.0.13-linux-x86_64.zst",
+                "https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/agent-host-2.0.25-linux-x86_64.zst",
             ),
             digest: Some(Cow::Borrowed(
-                "3ccdb9b34f90214cded924cf1b3f5f91282668a09c76ca729af09c3099d2b4c6",
+                "c5f054dd3010f244443a85b5638295385ea873b24fe53cab0247bb0fd6665f9f",
             )),
-            bytes: Some(159_260_606),
+            bytes: Some(165_408_425),
             dir: "",
             strip: "",
         }],
     },
     Package {
         id: "opencode",
-        version: "2.4.5",
+        version: "2.6.5",
         executable: "opencode",
         node: false,
         assets: &[Asset {
             url: Cow::Borrowed(
-                "https://github.com/anomalyco/opencode/releases/download/v2.4.5/opencode-linux-x64-baseline.tar.gz",
+                "https://github.com/anomalyco/opencode/releases/download/v2.6.5/opencode-linux-x64-baseline.tar.gz",
             ),
             digest: Some(Cow::Borrowed(
-                "51a439e5522d4dd05c2ac8e97cf3cfddeffdc3d4116f644acb901741d940fdff",
+                "cf5c94301005eb2691aa526a1fb5f2295ad87cea960b8c10af1efa3e0857c668",
             )),
-            bytes: Some(133_365_866),
+            bytes: Some(129_894_868),
             dir: "",
             strip: "0",
         }],
@@ -208,10 +211,7 @@ impl Package {
 
     pub fn installed(&self, root: &Path) -> Option<Installed> {
         let dir = self.install_path(root);
-        if !dir.symlink_metadata().ok()?.is_dir()
-            || !dir.join(self.executable).is_file()
-            || (self.node && !node_path(root).is_file())
-        {
+        if !dir.symlink_metadata().ok()?.is_dir() || !dir.join(self.executable).is_file() {
             return None;
         }
         let mut installed =
@@ -219,11 +219,13 @@ impl Package {
                 .ok()
                 .flatten()?;
         if self.node {
-            installed.bytes += [node_path(root), node_dir(root).join("LICENSE")]
-                .iter()
-                .filter_map(|file| file.metadata().ok())
-                .map(|meta| meta.len())
-                .sum::<u64>();
+            for dir in [node_dir(root), root.join(PREVIOUS_NODE_DIR)] {
+                installed.bytes += [dir.join("bin/node"), dir.join("LICENSE")]
+                    .iter()
+                    .filter_map(|file| file.metadata().ok())
+                    .map(|meta| meta.len())
+                    .sum::<u64>();
+            }
         }
         Some(installed)
     }
@@ -234,9 +236,28 @@ impl Package {
             version: Cow::Borrowed(self.version),
             assets: Cow::Borrowed(self.assets),
             expanded: (self.id == "grok").then_some((
-                323_479_032,
-                Cow::Borrowed("1f7bb5405f8f23ccaa306f0333b5f2320edbd36177f6954befb5236f6d59879d"),
+                339_821_208,
+                Cow::Borrowed("beab55874d800d0c12946f349f2508e83c64cf4773c03f377611dafcf30e6f6f"),
             )),
+        }
+    }
+
+    pub(crate) fn needs_runtime(&self, root: &Path) -> bool {
+        self.node && !node_path(root).is_file()
+    }
+
+    pub fn catalog_update(&'static self, root: &Path, installed: &str) -> Option<Release> {
+        if updates::is_newer(self.version, installed) {
+            Some(self.release())
+        } else if self.needs_runtime(root) {
+            Some(Release {
+                package: self,
+                version: Cow::Owned(installed.to_owned()),
+                assets: Cow::Borrowed(&[]),
+                expanded: None,
+            })
+        } else {
+            None
         }
     }
 
@@ -285,8 +306,21 @@ pub struct Release {
 }
 
 impl Release {
+    pub(crate) fn runtime_only(&self) -> bool {
+        self.assets.is_empty()
+    }
+
+    pub(crate) fn applies_to(&self, root: &Path, installed: &str) -> bool {
+        if self.runtime_only() {
+            self.version == installed && self.package.needs_runtime(root)
+        } else {
+            updates::is_newer(&self.version, installed)
+        }
+    }
+
     pub fn assets(&self, root: &Path) -> impl Iterator<Item = &Asset> {
-        (self.package.node && !node_path(root).is_file())
+        self.package
+            .needs_runtime(root)
             .then_some(&NODE)
             .into_iter()
             .chain(self.assets.iter())
@@ -298,7 +332,7 @@ impl Release {
 }
 
 fn node_dir(root: &Path) -> PathBuf {
-    root.join("node-24.23.0")
+    root.join(format!("node-{NODE_VERSION}"))
 }
 fn node_path(root: &Path) -> PathBuf {
     node_dir(root).join("bin/node")
@@ -395,12 +429,12 @@ pub async fn install(
             package
                 .installed(root)
                 .is_some_and(|installed| installed.version == expected)
-                && updates::is_newer(&release.version, expected),
+                && release.applies_to(root, expected),
             "The installed agent changed. Reopen Agents to review the update."
         );
     } else {
         ensure!(
-            package.installed(root).is_none(),
+            !release.runtime_only() && package.installed(root).is_none(),
             "This agent is already installed. Reopen Agents to review it."
         );
     }
@@ -501,8 +535,8 @@ pub async fn install(
                 .arg(asset.strip);
             if is_node {
                 tar.args([
-                    "node-v24.23.0-linux-x64/bin/node",
-                    "node-v24.23.0-linux-x64/LICENSE",
+                    format!("node-v{NODE_VERSION}-linux-x64/bin/node"),
+                    format!("node-v{NODE_VERSION}-linux-x64/LICENSE"),
                 ]);
             }
             checked(&mut tar, &cancel).await?;
@@ -515,6 +549,11 @@ pub async fn install(
         report(completed, total);
     }
     ensure!(!cancel.is_cancelled(), "Installation cancelled");
+    if release.runtime_only() {
+        let node = new_node.context("Missing Node runtime")?;
+        publish_node(root, &stage, node)?;
+        return Ok(());
+    }
     ensure!(
         payload.join(package.executable).is_file(),
         "Package is missing its executable"
@@ -539,7 +578,7 @@ pub async fn install(
     }
     let result = (|| -> Result<()> {
         if let Some(node) = new_node {
-            fs::rename(node, node_dir(root))?;
+            publish_node(root, &stage, node)?;
         }
         fs::rename(&payload, &installed)?;
         Ok(())
@@ -552,6 +591,38 @@ pub async fn install(
         );
     }
     result
+}
+
+fn publish_node(root: &Path, stage: &tempfile::TempDir, node: PathBuf) -> Result<()> {
+    ensure!(node.join("bin/node").is_file(), "Missing Node executable");
+    let destination = node_dir(root);
+    let backup = match destination.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(meta.is_dir(), "The Node runtime directory was replaced");
+            let backup = tempfile::tempdir_in(root)?;
+            fs::rename(&destination, backup.path().join("runtime"))?;
+            Some(backup)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Err(error) = fs::rename(node, &destination) {
+        if let Some(backup) = backup
+            && fs::rename(backup.path().join("runtime"), destination).is_err()
+        {
+            let recovery = backup.keep();
+            bail!(
+                "Could not restore the Node runtime. It is preserved in {}",
+                recovery.display()
+            );
+        }
+        return Err(error.into());
+    }
+    let previous = root.join(PREVIOUS_NODE_DIR);
+    if previous.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        let _ = fs::rename(previous, stage.path().join("retired-runtime"));
+    }
+    Ok(())
 }
 
 fn tree_size(root: &Path) -> std::io::Result<u64> {
@@ -583,11 +654,15 @@ pub fn remove(root: &Path, package: &'static Package) -> Result<()> {
             .iter()
             .filter(|other| other.node)
             .all(|other| !other.install_path(root).exists())
-        && node_dir(root)
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.is_dir())
     {
-        fs::rename(node_dir(root), trash.path().join("runtime"))?;
+        for (dir, name) in [
+            (node_dir(root), "runtime"),
+            (root.join(PREVIOUS_NODE_DIR), "retired-runtime"),
+        ] {
+            if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                fs::rename(dir, trash.path().join(name))?;
+            }
+        }
     }
     trash.close()?;
     Ok(())
@@ -635,6 +710,10 @@ pub fn resolve(
         && (id != "codex" || native != Some(false))
         && package.installed(&root).is_some()
     {
+        ensure!(
+            !package.needs_runtime(&root),
+            "Update this agent to install its Node {NODE_VERSION} runtime"
+        );
         let spec = package.launch(&root, spec);
         return Ok(if id == "codex" {
             (native_codex(spec, locations), true)
@@ -657,4 +736,54 @@ pub fn resolve(
     );
     spec.executable = spec.executable_path(workspace)?;
     Ok((spec, false))
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_gemini_can_upgrade_only_its_runtime() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let locations = config::Locations {
+            config: folder.path().join("config.toml"),
+            state: folder.path().join("state"),
+        };
+        let config = config::Config::load(&locations.config)?;
+        let package = package("gemini").unwrap();
+        let root = managed_root(&locations);
+        let script = package.install_path(&root).join(package.executable);
+        fs::create_dir_all(script.parent().unwrap())?;
+        fs::write(&script, "Gemini fixture")?;
+        let legacy = root.join(PREVIOUS_NODE_DIR);
+        fs::create_dir_all(legacy.join("bin"))?;
+        fs::write(legacy.join("bin/node"), "Old fixture runtime")?;
+        config::save_json(
+            &package.install_path(&root).join("installed.json"),
+            &Installed {
+                version: package.version.into(),
+                bytes: 14,
+            },
+        )?;
+
+        assert!(package.installed(&root).is_some());
+        let release = package.catalog_update(&root, package.version).unwrap();
+        assert!(release.runtime_only() && release.applies_to(&root, package.version));
+        let urls: Vec<_> = release.assets(&root).map(|asset| &asset.url).collect();
+        assert_eq!(urls, [&NODE.url]);
+        assert!(resolve(&config, &locations, "gemini", folder.path(), None).is_err());
+
+        let stage = tempfile::tempdir_in(&root)?;
+        let staged = stage.path().join("node");
+        fs::create_dir_all(staged.join("bin"))?;
+        fs::write(staged.join("bin/node"), "Updated fixture runtime")?;
+        publish_node(&root, &stage, staged)?;
+        let (spec, native) = resolve(&config, &locations, "gemini", folder.path(), None)?;
+        assert!(!native);
+        assert_eq!(spec.executable, node_path(&root));
+        assert_eq!(fs::read_to_string(script)?, "Gemini fixture");
+        assert!(!legacy.exists());
+        assert!(package.catalog_update(&root, package.version).is_none());
+        Ok(())
+    }
 }
