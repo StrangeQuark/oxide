@@ -424,15 +424,14 @@ impl Ide {
                             if ui.button("Compare").clicked() {
                                 diff = Some((
                                     "Disk → editor buffer".into(),
-                                    git::text_diff(on_disk, &doc.text),
+                                    git::text_diff(on_disk, &doc.content()),
                                 ));
                             }
                             if ui.button("Use disk version").clicked() {
                                 reload = Some(on_disk.clone());
                             }
                         }
-                        if doc.preview.is_none()
-                            && !matches!(conflict, Conflict::Unreadable(_))
+                        if !matches!(conflict, Conflict::Unreadable(_))
                             && ui
                                 .button("Write editor version")
                                 .on_hover_text("Replace the current disk version")
@@ -466,6 +465,9 @@ impl Ide {
                         );
                         if search.gained_focus() || (search.changed() && query.is_empty()) {
                             doc.selection = None;
+                            if let Some(large) = &mut doc.large {
+                                large.anchor = large.caret;
+                            }
                         }
                         if (ui.button("Next").clicked()
                             || (search.lost_focus()
@@ -480,44 +482,13 @@ impl Ide {
                                 .desired_width(125.0),
                         );
                         if ui.button("Replace").clicked() && !query.is_empty() {
-                            if let Some(selected) = doc
-                                .selection
-                                .as_ref()
-                                .filter(|_| doc.selected().as_deref() == Some(query.as_str()))
-                            {
-                                let byte = |n| {
-                                    doc.text
-                                        .char_indices()
-                                        .nth(n)
-                                        .map_or(doc.text.len(), |(index, _)| index)
-                                };
-                                let range = byte(selected.start)..byte(selected.end);
-                                if doc.text.len() + replace.len() <= EDIT_LIMIT {
-                                    let mut dirty = workspace.dirty.lock().unwrap();
-                                    doc.text.replace_range(range, replace);
-                                    if doc.dirty() {
-                                        dirty.insert(doc.path.clone());
-                                    }
-                                    changed = true;
-                                }
-                            }
+                            let _guard = workspace.dirty.lock().unwrap();
+                            changed |= doc.replace_selected(query, replace);
                             doc.find_next(query);
                         }
                         if ui.button("Replace All").clicked() && !query.is_empty() {
-                            let count = doc.text.matches(query.as_str()).count();
-                            let size = doc
-                                .text
-                                .len()
-                                .saturating_sub(count * query.len())
-                                .saturating_add(count.saturating_mul(replace.len()));
-                            if size <= EDIT_LIMIT {
-                                let mut dirty = workspace.dirty.lock().unwrap();
-                                doc.text = doc.text.replace(query.as_str(), replace.as_str());
-                                if doc.dirty() {
-                                    dirty.insert(doc.path.clone());
-                                }
-                                changed = true;
-                            }
+                            let _guard = workspace.dirty.lock().unwrap();
+                            changed |= doc.replace_all(query, replace);
                         }
                         if button(ui, "×", "Close find and replace").clicked() {
                             reset = true;
@@ -533,58 +504,28 @@ impl Ide {
                 self.find = None;
             }
         }
-        if let Some(rope) = &doc.preview {
-            ui.weak("Large-file preview · read-only");
-            let overview = self
-                .git
-                .repository
-                .then(|| overview::Overview::reserve(ui, doc.widget_id().with("changes")));
-            let mut scroll = ScrollArea::both().id_salt(("preview", &doc.path));
-            if let Some(overview) = &overview {
-                scroll = overview.scroll(scroll);
-            }
-            if let Some(row) = doc.preview_jump.take() {
-                scroll = scroll
-                    .vertical_scroll_offset(row as f32 * (18.0 + ui.spacing().item_spacing.y));
-            }
-            let count = rope.len_lines();
-            let output = scroll.show_rows(ui, 18.0, count, |ui, range| {
-                for index in range {
-                    let line: String = rope.line(index).chars().take(1500).collect();
-                    let row = ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "  {:>5}  {}",
-                                index + 1,
-                                line.trim_end_matches(['\r', '\n'])
-                            ))
-                            .monospace()
-                            .line_height(Some(18.0)),
-                        )
-                        .extend(),
-                    );
-                    overview::gutter(
-                        ui,
-                        row.rect.left() + 2.0,
-                        index..index + 1,
-                        count,
-                        marks,
-                        |line| {
-                            if line == index {
-                                row.rect.top()
-                            } else {
-                                row.rect.bottom()
-                            }
-                        },
-                    );
+        let id = doc.widget_id();
+        if let Some(large) = &mut doc.large {
+            let extension = doc.path.extension().and_then(|ext| ext.to_str());
+            let mut dirty = workspace.dirty.lock().unwrap();
+            if super::large_editor::show(
+                ui,
+                id,
+                large,
+                extension,
+                self.runtime.handle(),
+                (marks, self.git.repository),
+            ) {
+                doc.revision = doc.revision.wrapping_add(1);
+                if large.dirty() {
+                    dirty.insert(doc.path.clone());
+                } else {
+                    dirty.remove(&doc.path);
                 }
-            });
-            if let Some(overview) = overview {
-                overview.paint(ui, &output, count, marks, false);
+                ui.ctx().request_repaint();
             }
         } else {
             doc.highlighter();
-            let id = doc.widget_id();
             let overview = self
                 .git
                 .repository

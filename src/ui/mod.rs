@@ -1,6 +1,7 @@
 mod agent;
 mod dialogs;
 mod diff;
+mod large_editor;
 mod markdown;
 mod overview;
 mod workbench;
@@ -497,8 +498,11 @@ impl Ide {
                     self.diagnostics = true;
                 }
                 if let Some(doc) = self.selected.and_then(|index| self.docs.get(index)) {
-                    let caret = doc.selection.as_ref().map_or(0, |selection| selection.end);
-                    let (line, col) =
+                    let (line, col) = if let Some(large) = &doc.large {
+                        let (row, column) = large.position(large.caret);
+                        (row + 1, column + 1)
+                    } else {
+                        let caret = doc.selection.as_ref().map_or(0, |selection| selection.end);
                         doc.text
                             .chars()
                             .take(caret)
@@ -508,15 +512,12 @@ impl Ide {
                                 } else {
                                     (line, col + 1)
                                 }
-                            });
+                            })
+                    };
                     ui.label(
-                        RichText::new(if doc.preview.is_some() {
-                            "Read-only".into()
-                        } else {
-                            format!("Ln {line}, Col {col}   UTF-8")
-                        })
-                        .weak()
-                        .small(),
+                        RichText::new(format!("Ln {line}, Col {col}   UTF-8"))
+                            .weak()
+                            .small(),
                     );
                 }
             });

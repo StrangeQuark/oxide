@@ -14,10 +14,10 @@ use crate::{
     },
     config::{self, Config, Locations, Preferences, WorkspaceState},
     diagnostics,
-    editor::{Document, MAX_TABS, label},
+    editor::{Document, FILE_LIMIT, MAX_TABS, label},
     git, search,
     terminal::{MAX_TERMINALS, Terminal},
-    workspace::{FileTree, TEXT_LIMIT, Workspace},
+    workspace::{FileTree, Workspace},
 };
 use anyhow::{Context, Result, bail};
 use eframe::egui::{self, Context as Gui};
@@ -626,9 +626,23 @@ impl Ide {
     }
 
     pub fn select_doc(&mut self, index: usize) {
+        if self.selected != Some(index) {
+            self.release_large_highlighter();
+        }
         self.selected = Some(index);
         self.selected_diff = None;
         self.schedule_save();
+    }
+
+    fn release_large_highlighter(&mut self) {
+        if let Some(large) = self
+            .selected
+            .and_then(|index| self.docs.get_mut(index))
+            .and_then(|doc| doc.large.as_mut())
+        {
+            large.syntax = None;
+            large.syntax_checked = false;
+        }
     }
 
     pub fn close_file(&mut self, index: usize, discard: bool) {
@@ -854,10 +868,12 @@ impl Ide {
             .map(|change| change.index);
         let path = relative.to_owned();
         let root = workspace.root.clone();
-        let text = doc
-            .preview
-            .as_ref()
-            .map_or_else(|| doc.text.clone(), ToString::to_string);
+        let rope = doc.large.as_ref().map(|large| large.rope.clone());
+        let text = if rope.is_none() {
+            doc.text.clone()
+        } else {
+            String::new()
+        };
         self.serial += 1;
         let id = self.serial;
         state.request = Some((id, stamp));
@@ -872,7 +888,7 @@ impl Ide {
                 };
                 let marks = tokio::task::spawn_blocking({
                     let baseline = baseline.clone();
-                    move || baseline.marks(&text)
+                    move || baseline.marks(&rope.map_or(text, |rope| rope.to_string()))
                 })
                 .await
                 .unwrap_or_default();
@@ -947,6 +963,7 @@ impl Ide {
     }
 
     pub fn select_diff(&mut self, index: usize) {
+        self.release_large_highlighter();
         self.selected = None;
         self.selected_diff = Some(index);
         self.ctx.memory_mut(|memory| {
@@ -1606,13 +1623,11 @@ impl Ide {
             .and_then(|index| self.docs.get(index))
             .context("Open a file in the editor")?;
         self.workspace()?.agent_path(&doc.path, false)?;
-        if doc.preview.is_some() {
-            bail!("This file is too large to attach");
-        }
         let text = if selection {
             doc.selected().context("Select editor text first")?
         } else {
-            doc.text.clone()
+            anyhow::ensure!(doc.large.is_none(), "This file is too large to attach");
+            doc.content().into_owned()
         };
         let label = if selection {
             format!("{} selection", label(&doc.path))
@@ -2596,7 +2611,7 @@ impl Ide {
                             paths
                                 .into_iter()
                                 .map(|(path, revision)| {
-                                    let disk = workspace.read_optional(&path, TEXT_LIMIT);
+                                    let disk = workspace.read_optional(&path, FILE_LIMIT);
                                     (path, revision, disk)
                                 })
                                 .collect()

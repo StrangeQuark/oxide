@@ -40,7 +40,7 @@ Run without a path to reopen the most recent workspace or select a folder. Nativ
 
 Right-click an Explorer item to create, rename, move, delete, or copy its path. Use **Source Control** to review diffs, stage, unstage, commit, switch local branches, pull with fast-forward only, or push. For remotes that need interactive authentication, sign in through your normal Git credential helper or terminal.
 
-Oxide automatically reloads saved buffers that change on disk. If a file also has unsaved changes, use the conflict controls to compare and choose the version to keep. Files above 384 KiB and files with exceptionally long lines open in read-only preview up to 1 MiB. Use the terminal for files over that limit.
+Oxide automatically reloads saved buffers that change on disk. If a file also has unsaved changes, use the conflict controls to compare and choose the version to keep. You can edit UTF-8 files up to 16 MiB. For larger buffers and long lines, Oxide draws only the visible part of the file.
 
 ## Agents and settings
 
