@@ -1,7 +1,9 @@
-use crate::workspace::{EDIT_LIMIT, TEXT_LIMIT, Workspace};
+mod large;
+
+use crate::workspace::{EDIT_LIMIT, Workspace};
 use anyhow::{Result, bail};
 use eframe::egui::{self, Color32, FontId, TextFormat, text::LayoutJob};
-use ropey::Rope;
+pub(crate) use large::{FILE_LIMIT, LargeDocument};
 use std::{
     ops::Range,
     path::{Path, PathBuf},
@@ -19,7 +21,7 @@ pub struct Syntax {
 }
 
 #[derive(Clone, Copy)]
-enum Tone {
+pub(crate) enum Tone {
     Comment,
     Keyword,
     String,
@@ -28,8 +30,9 @@ enum Tone {
     Function,
 }
 
-pub const HIGHLIGHT_LIMIT: usize = 96 * 1024;
+pub const HIGHLIGHT_LIMIT: usize = 128 * 1024;
 pub const MAX_TABS: usize = 32;
+const VIRTUAL_EDITOR_THRESHOLD: usize = 96 * 1024;
 
 fn grammar(extension: &str) -> Option<(Language, &'static str)> {
     Some(match extension {
@@ -220,6 +223,22 @@ impl Syntax {
         color: Color32,
         dark: bool,
     ) -> LayoutJob {
+        if let Some(syntax) = syntax.filter(|_| text.len() <= HIGHLIGHT_LIMIT) {
+            syntax.update(text);
+            Self::layout_spans(text, 0, &syntax.spans, wrap, color, dark)
+        } else {
+            Self::layout_spans(text, 0, &[], wrap, color, dark)
+        }
+    }
+
+    pub(crate) fn layout_spans(
+        text: &str,
+        start: usize,
+        spans: &[(Range<usize>, Tone)],
+        wrap: f32,
+        color: Color32,
+        dark: bool,
+    ) -> LayoutJob {
         let font = FontId::monospace(13.0);
         let format = TextFormat {
             font_id: font.clone(),
@@ -229,28 +248,28 @@ impl Syntax {
         };
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap;
-        if let Some(syntax) = syntax.filter(|_| text.len() <= HIGHLIGHT_LIMIT) {
-            syntax.update(text);
-            let mut end = 0;
-            for (range, tone) in &syntax.spans {
-                if range.start < end {
-                    continue;
-                }
-                job.append(&text[end..range.start], 0.0, format.clone());
-                job.append(
-                    &text[range.clone()],
-                    0.0,
-                    TextFormat {
-                        color: tone.color(dark),
-                        ..format.clone()
-                    },
-                );
-                end = range.end;
+        let mut end = 0;
+        for (range, tone) in spans
+            .iter()
+            .take_while(|(range, _)| range.start < start + text.len())
+        {
+            let first = range.start.saturating_sub(start);
+            let last = range.end.saturating_sub(start).min(text.len());
+            if first < end || first >= last {
+                continue;
             }
-            job.append(&text[end..], 0.0, format);
-        } else {
-            job.append(text, 0.0, format);
+            job.append(&text[end..first], 0.0, format.clone());
+            job.append(
+                &text[first..last],
+                0.0,
+                TextFormat {
+                    color: tone.color(dark),
+                    ..format.clone()
+                },
+            );
+            end = last;
         }
+        job.append(&text[end..], 0.0, format);
         job
     }
 }
@@ -304,7 +323,7 @@ pub enum Conflict {
 pub struct Document {
     pub path: PathBuf,
     pub text: String,
-    pub preview: Option<Rope>,
+    pub(crate) large: Option<LargeDocument>,
     pub base: String,
     pub syntax: Option<Syntax>,
     syntax_checked: bool,
@@ -313,27 +332,27 @@ pub struct Document {
     pub conflict: Option<Conflict>,
     pub epoch: u64,
     pub revision: u64,
-    pub preview_jump: Option<usize>,
 }
 
 impl Document {
     pub fn load(workspace: &Workspace, path: PathBuf) -> Result<Self> {
-        let text = workspace.read(&path, TEXT_LIMIT)?;
+        let text = workspace.read(&path, FILE_LIMIT)?;
         Ok(Self::new(path, text))
     }
 
     fn new(path: PathBuf, mut text: String) -> Self {
-        let preview = (text.len() > EDIT_LIMIT || text.lines().any(|line| line.len() > 16 * 1024))
-            .then(|| {
-                let rope = Rope::from_str(&text);
-                text = String::new();
-                rope
-            });
+        let large = (text.len() > VIRTUAL_EDITOR_THRESHOLD
+            || text.lines().any(|line| line.len() > 16 * 1024))
+        .then(|| {
+            let document = LargeDocument::new(&text);
+            text = String::new();
+            document
+        });
         Self {
             path,
             base: text.clone(),
             text,
-            preview,
+            large,
             syntax: None,
             syntax_checked: false,
             selection: None,
@@ -341,7 +360,6 @@ impl Document {
             conflict: None,
             epoch: 0,
             revision: 0,
-            preview_jump: None,
         }
     }
 
@@ -354,7 +372,7 @@ impl Document {
     }
 
     pub fn highlighter(&mut self) {
-        if !self.syntax_checked && self.preview.is_none() {
+        if !self.syntax_checked {
             self.syntax_checked = true;
             self.syntax = self
                 .path
@@ -365,29 +383,45 @@ impl Document {
     }
 
     pub fn dirty(&self) -> bool {
-        self.text != self.base
+        self.large
+            .as_ref()
+            .map_or_else(|| self.text != self.base, LargeDocument::dirty)
+    }
+
+    pub(crate) fn content(&self) -> std::borrow::Cow<'_, str> {
+        self.large.as_ref().map_or_else(
+            || self.text.as_str().into(),
+            |doc| doc.rope.to_string().into(),
+        )
+    }
+
+    fn base_is(&self, text: &str) -> bool {
+        self.large
+            .as_ref()
+            .map_or_else(|| self.base == text, |doc| doc.saved_is(text))
     }
 
     pub fn save(&mut self, workspace: &Workspace, overwrite: bool) -> Result<()> {
-        if self.preview.is_some() {
-            bail!("This file is in read-only large-file mode");
-        }
         let mut dirty = workspace.dirty.lock().unwrap();
-        let disk = workspace.read_optional(&self.path, TEXT_LIMIT);
+        let disk = workspace.read_optional(&self.path, FILE_LIMIT);
         let expected = match (overwrite, &self.conflict) {
             (true, Some(Conflict::Changed(text))) => {
                 matches!(&disk, Ok(Some(disk)) if disk == text)
             }
             (true, Some(Conflict::Missing)) => matches!(&disk, Ok(None)),
-            _ => matches!(&disk, Ok(Some(disk)) if disk == &self.base),
+            _ => matches!(&disk, Ok(Some(disk)) if self.base_is(disk)),
         };
         if !expected {
             self.conflict = Some(Self::conflict_for(disk));
             bail!("The disk version changed. Resolve the conflict before saving.");
         }
         let create = matches!(disk, Ok(None));
-        workspace.atomic_write(&self.path, &self.text, create)?;
-        self.base.clone_from(&self.text);
+        workspace.atomic_write(&self.path, &self.content(), create)?;
+        if let Some(large) = &mut self.large {
+            large.mark_saved();
+        } else {
+            self.base.clone_from(&self.text);
+        }
         self.revision = self.revision.wrapping_add(1);
         self.conflict = None;
         dirty.remove(&self.path);
@@ -396,10 +430,7 @@ impl Document {
 
     pub fn refresh(&mut self, disk: Result<Option<String>>) {
         if let Ok(Some(text)) = &disk
-            && self
-                .preview
-                .as_ref()
-                .map_or(text == &self.base, |preview| preview == text.as_str())
+            && self.base_is(text)
         {
             self.conflict = None;
             return;
@@ -430,11 +461,12 @@ impl Document {
     }
 
     pub fn goto_line(&mut self, line: usize) {
-        if let Some(preview) = &self.preview {
-            self.preview_jump = Some(
-                line.saturating_sub(1)
-                    .min(preview.len_lines().saturating_sub(1)),
-            );
+        if let Some(large) = &mut self.large {
+            let row = line
+                .saturating_sub(1)
+                .min(large.rope.len_lines().saturating_sub(1));
+            large.move_to(large.rope.line_to_char(row), false);
+            large.focus = true;
             return;
         }
         let char_index = self
@@ -447,6 +479,10 @@ impl Document {
     }
 
     pub fn selected(&self) -> Option<String> {
+        if let Some(large) = &self.large {
+            let range = large.selection();
+            return (!range.is_empty()).then(|| large.rope.slice(range).to_string());
+        }
         let range = self.selection.as_ref()?;
         (!range.is_empty()).then(|| {
             self.text
@@ -460,6 +496,9 @@ impl Document {
     pub fn find_next(&mut self, query: &str) -> bool {
         if query.is_empty() {
             return false;
+        }
+        if let Some(large) = &mut self.large {
+            return large.find_next(query);
         }
         let end = self.selection.as_ref().map_or(0, |range| range.end);
         let start = self
@@ -477,6 +516,54 @@ impl Document {
             true
         } else {
             false
+        }
+    }
+
+    pub(crate) fn replace_selected(&mut self, query: &str, replacement: &str) -> bool {
+        if let Some(large) = &mut self.large {
+            let range = large.selection();
+            return large.rope.slice(range.clone()) == query && large.replace(range, replacement);
+        }
+        let Some(range) = self
+            .selection
+            .clone()
+            .filter(|_| self.selected().as_deref() == Some(query))
+        else {
+            return false;
+        };
+        let byte = |n| {
+            self.text
+                .char_indices()
+                .nth(n)
+                .map_or(self.text.len(), |(offset, _)| offset)
+        };
+        let bytes = byte(range.start)..byte(range.end);
+        if self.text.len() - bytes.len() + replacement.len() > EDIT_LIMIT {
+            return false;
+        }
+        self.text.replace_range(bytes, replacement);
+        true
+    }
+
+    pub(crate) fn replace_all(&mut self, query: &str, replacement: &str) -> bool {
+        let text = self.content();
+        let count = text.matches(query).count();
+        let limit = if self.large.is_some() {
+            FILE_LIMIT
+        } else {
+            EDIT_LIMIT
+        };
+        let size = (text.len() - count * query.len())
+            .saturating_add(count.saturating_mul(replacement.len()));
+        if count == 0 || size > limit || query == replacement || replacement.contains('\0') {
+            return false;
+        }
+        let replacement = text.replace(query, replacement);
+        if let Some(large) = &mut self.large {
+            large.replace(0..large.rope.len_chars(), &replacement)
+        } else {
+            self.text = replacement;
+            true
         }
     }
 
@@ -500,6 +587,42 @@ pub fn label(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_file_edits_undo_and_save_with_disk_conflict_checks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = Workspace::open(temp.path())?;
+        let path = workspace.root.join("large.rs");
+        let initial = "let text = \"café\";\r\n".repeat(55_000);
+        workspace.atomic_write(&path, &initial, true)?;
+        let mut document = Document::load(&workspace, path.clone())?;
+        let large = document.large.as_mut().unwrap();
+        assert_eq!(large.newline, "\r\n");
+        assert!(large.replace(0..3, "const"));
+        assert!(large.dirty());
+        assert!(large.undo(false));
+        assert!(!large.dirty());
+        assert!(large.undo(true));
+        document.save(&workspace, false)?;
+        assert!(!document.dirty());
+        assert_eq!(
+            workspace.read(&path, FILE_LIMIT)?,
+            initial.replacen("let", "const", 1)
+        );
+
+        assert!(document.large.as_mut().unwrap().replace(0..5, "static"));
+        workspace.atomic_write(&path, "external version", false)?;
+        assert!(document.save(&workspace, false).is_err());
+        assert_eq!(workspace.read(&path, FILE_LIMIT)?, "external version");
+        assert!(matches!(document.conflict, Some(Conflict::Changed(_))));
+        document.save(&workspace, true)?;
+        assert!(
+            workspace
+                .read(&path, FILE_LIMIT)?
+                .starts_with("static text")
+        );
+        Ok(())
+    }
 
     #[test]
     fn supported_queries_load_and_incremental_unicode_edits_reparse() {

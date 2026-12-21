@@ -8,6 +8,19 @@ Linux PSS apportions shared pages, while summed descendant RSS counts shared pag
 
 The original goals are empty IDE PSS at most 75 MB, typical project PSS at most 100 MB, idle CPU at most 0.5%, roughly one second warm startup, and a stripped executable around 30 MB or less.
 
+## Editable large files
+
+Measured December 20, 2026 against `264f216` on the same i9-13900KF and Linux 7.0.0-48, using Xvfb with two llvmpipe threads. Each entry is the median of three release-build runs with fresh app state and no agent process. The fixtures were the same 99,372-byte copy of `src/app.rs`, 1 MiB and 10 MiB of repeated Rust statements, and a 512 KiB Rust string on one line.
+
+| File | First editor paint before → after | Peak IDE PSS before → after | Typing response before → after | Open CPU before → after |
+| --- | ---: | ---: | ---: | ---: |
+| `app.rs` | 44.1 → 13.3 ms | 95.7 → 79.1 MiB | 6.3 → 6.5 ms | 80 → 90 ms |
+| 1 MiB Rust | 12.8 → 12.8 ms | 76.2 → 79.4 MiB | read-only → 12.5 ms | 40 → 80 ms |
+| 10 MiB Rust | unavailable → 38.2 ms | unavailable → 93.4 MiB | unavailable → 6.5 ms | unavailable → 110 ms |
+| 512 KiB single line | 6.7 → 13.4 ms | 74.2 → 77.5 MiB | read-only → 6.6 ms | 30 → 80 ms |
+
+Open time measures the first visible change in the editor area after clicking the file. Open CPU includes the following 240 ms, when background highlighting can run. Typing response measures a keypress to a changed editor image, with roughly 6 ms polling resolution, and a save confirms the edit. Peak PSS covers opening, scrolling, typing, and saving. A fixed burst of 35 scroll events used 1.24–1.26 CPU seconds before and 1.25–1.27 CPU seconds after, including software rendering. Pre-open PSS stayed around 73 MiB. The release binary grew from 29,791,120 to 29,919,152 bytes (+0.43%).
+
 ## Optional agent downloads
 
 Measured December 6, 2026 with the same locked release build and benchmark before and after adding the manager. Both runs used the same i9-13900KF, Ubuntu 26.04.1 LTS, Linux 7.0.0-44, and Xvfb with llvmpipe on LLVM 22.1.2. The baseline was `bd1e7ff`. Each run started with fresh application state.
