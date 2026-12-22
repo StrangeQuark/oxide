@@ -401,6 +401,39 @@ impl Document {
             .map_or_else(|| self.base == text, |doc| doc.saved_is(text))
     }
 
+    pub(crate) fn recovery_buffers(&self) -> (ropey::Rope, ropey::Rope) {
+        self.large.as_ref().map_or_else(
+            || {
+                (
+                    ropey::Rope::from_str(&self.base),
+                    ropey::Rope::from_str(&self.text),
+                )
+            },
+            |large| (large.saved_buffer(), large.rope.clone()),
+        )
+    }
+
+    pub(crate) fn recovered(
+        path: PathBuf,
+        base: String,
+        text: String,
+        disk: Result<Option<String>>,
+    ) -> Self {
+        if let Ok(Some(current)) = &disk
+            && current == &text
+        {
+            return Self::new(path, text);
+        }
+        let mut doc = Self::new(path, text);
+        if let Some(large) = &mut doc.large {
+            large.set_recovered_base(&base);
+        } else {
+            doc.base = base;
+        }
+        doc.refresh(disk);
+        doc
+    }
+
     pub fn save(&mut self, workspace: &Workspace, overwrite: bool) -> Result<()> {
         let mut dirty = workspace.dirty.lock().unwrap();
         let disk = workspace.read_optional(&self.path, FILE_LIMIT);

@@ -95,6 +95,15 @@ impl LargeDocument {
         self.saved_state = self.state;
     }
 
+    pub(super) fn saved_buffer(&self) -> Rope {
+        self.saved.clone()
+    }
+
+    pub(super) fn set_recovered_base(&mut self, base: &str) {
+        self.saved = Rope::from_str(base);
+        self.saved_state = u64::MAX;
+    }
+
     pub fn selection(&self) -> Range<usize> {
         self.caret.min(self.anchor)..self.caret.max(self.anchor)
     }

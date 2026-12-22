@@ -5,6 +5,7 @@ mod diagnostics;
 mod editor;
 mod git;
 mod process;
+mod recovery;
 mod search;
 mod terminal;
 mod ui;

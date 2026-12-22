@@ -317,8 +317,17 @@ impl Ide {
                     self.save_file(true);
                     ui.close();
                 }
+                if self
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|journal| !journal.pending.is_empty())
+                    && ui.button("Recover Unsaved Work…").clicked()
+                {
+                    self.show_dialog(Dialog::Recover);
+                    ui.close();
+                }
                 if ui.button("Quit").clicked() {
-                    self.request_quit(ui);
+                    self.request_quit();
                     ui.close();
                 }
             });
@@ -411,7 +420,7 @@ impl Ide {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if window_button(ui, WindowIcon::Close) {
-                    self.request_quit(ui);
+                    self.request_quit();
                 }
                 let icon = if maximized {
                     WindowIcon::Restore
@@ -444,11 +453,12 @@ impl Ide {
         });
     }
 
-    fn request_quit(&mut self, ui: &Ui) {
-        if self.has_pending_work() {
+    fn request_quit(&mut self) {
+        if self.has_active_work() {
             self.show_dialog(Dialog::Quit);
-        } else {
-            ui.send_viewport_cmd(ViewportCommand::Close);
+        } else if let Err(error) = self.keep_edits_and_quit() {
+            self.fail(error);
+            self.show_dialog(Dialog::Quit);
         }
     }
 

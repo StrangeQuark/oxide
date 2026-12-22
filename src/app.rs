@@ -1,3 +1,5 @@
+mod recovery;
+
 use crate::{
     agents::{
         CodexMode,
@@ -15,7 +17,9 @@ use crate::{
     config::{self, Config, Locations, Preferences, WorkspaceState},
     diagnostics,
     editor::{Document, FILE_LIMIT, MAX_TABS, label},
-    git, search,
+    git,
+    recovery::Journal,
+    search,
     terminal::{MAX_TERMINALS, Terminal},
     workspace::{FileTree, Workspace},
 };
@@ -44,6 +48,7 @@ type BufferChange = (PathBuf, u64, Result<Option<String>>);
 pub enum Task {
     Watch(Result<Watch>),
     Refresh(Vec<BufferChange>),
+    Recovery(Result<()>),
     Git(Result<git::Status>),
     GitCommand(Result<String>),
     GitDiff(u64, Result<git::FileDiff>),
@@ -84,6 +89,11 @@ pub enum Dialog {
     },
     Delete(PathBuf),
     CloseFile(usize),
+    Recover,
+    SaveCopy {
+        source: PathBuf,
+        name: String,
+    },
     Quit,
     Quick {
         query: String,
@@ -96,6 +106,10 @@ pub enum Dialog {
         input: String,
     },
     Diff {
+        title: String,
+        lines: git::Diff,
+    },
+    RecoveryDiff {
         title: String,
         lines: git::Diff,
     },
@@ -265,6 +279,9 @@ pub struct Ide {
     git_refresh_running: bool,
     git_revision: u64,
     save_due: Option<Instant>,
+    pub(crate) recovery: Option<Journal>,
+    recovery_due: Option<Instant>,
+    recovery_busy: bool,
     metrics_running: bool,
     auth_reconnect: Vec<(u64, Instant)>,
     last_files: Option<Instant>,
@@ -362,6 +379,9 @@ impl Ide {
             git_revision: 0,
             editor_changes: None,
             save_due: None,
+            recovery: None,
+            recovery_due: None,
+            recovery_busy: false,
             metrics_running: false,
             auth_reconnect: Vec::new(),
             last_files: None,
@@ -472,9 +492,11 @@ impl Ide {
     }
 
     pub fn has_pending_work(&self) -> bool {
-        self.docs.iter().any(Document::dirty)
-            || self.conversations.iter().any(|thread| thread.busy)
-            || self.git_running
+        self.docs.iter().any(Document::dirty) || self.has_active_work()
+    }
+
+    pub(crate) fn has_active_work(&self) -> bool {
+        self.git_running || self.conversations.iter().any(|thread| thread.busy)
     }
 
     pub fn trusted(&self) -> bool {
@@ -492,6 +514,8 @@ impl Ide {
         {
             return Ok(());
         }
+        self.flush_recovery()?;
+        let recovery = Journal::open(&self.locations.state, &workspace);
         self.record_files();
         self.manager.close_all();
         self.codex_account = CodexAccount::Unchecked;
@@ -529,6 +553,15 @@ impl Ide {
         self.searching = false;
         self.workspace = Some(workspace.clone());
         self.status = format!("Opened {}", workspace.root.display());
+        self.recovery_due = None;
+        self.recovery_busy = false;
+        self.recovery = match recovery {
+            Ok(journal) => Some(journal),
+            Err(error) => {
+                self.fail(error.context("Could not read unsaved recovery copies"));
+                None
+            }
+        };
         self.prefs.recent.retain(|path| path != &workspace.root);
         self.prefs.recent.insert(0, workspace.root.clone());
         self.prefs.recent.truncate(15);
@@ -558,6 +591,13 @@ impl Ide {
         );
         self.git_due = Some(Instant::now());
         self.schedule_save();
+        if self
+            .recovery
+            .as_ref()
+            .is_some_and(|journal| !journal.pending.is_empty())
+        {
+            self.show_dialog(Dialog::Recover);
+        }
         Ok(())
     }
 
@@ -650,6 +690,11 @@ impl Ide {
             self.show_dialog(Dialog::CloseFile(index));
             return;
         }
+        let path = self.docs[index].path.clone();
+        if let Err(error) = self.clear_recovery(&path) {
+            self.fail(error);
+            return;
+        }
         let doc = self.docs.remove(index);
         doc.forget_widget(&self.ctx);
         if let Some(workspace) = &self.workspace {
@@ -679,7 +724,14 @@ impl Ide {
         for (index, doc) in self.docs.iter_mut().enumerate() {
             if (all || self.selected == Some(index)) && doc.dirty() {
                 match doc.save(&workspace, false) {
-                    Ok(()) => saved += 1,
+                    Ok(()) => {
+                        saved += 1;
+                        if let Some(journal) = &mut self.recovery
+                            && let Err(error) = journal.clear(&doc.path)
+                        {
+                            failures.push(format!("{} · {error}", label(&doc.path)));
+                        }
+                    }
                     Err(error) => failures.push(format!("{} · {error}", label(&doc.path))),
                 }
             }
@@ -2343,6 +2395,7 @@ impl Ide {
             }
             Task::Watch(Ok(watch)) => self.watcher = Some(watch),
             Task::Watch(Err(error)) => self.fail(error),
+            Task::Recovery(result) => self.finish_recovery(result),
             Task::Refresh(files) => {
                 self.refresh_running = false;
                 for (path, revision, disk) in files {
@@ -2633,6 +2686,7 @@ impl Ide {
             self.job(async move { Task::Git(git::status(&root).await) }, false);
         }
         self.refresh_editor_marks(now);
+        self.refresh_recovery(now);
         if self.save_due.is_some_and(|when| now >= when) {
             self.save_due = None;
             if let Err(error) = self.persisted() {
@@ -2681,7 +2735,8 @@ impl Ide {
         } else {
             None
         };
-        if let Some(deadline) = [self.save_due, git, auth, metrics]
+        let recovery = self.recovery_due.filter(|_| !self.recovery_busy);
+        if let Some(deadline) = [self.save_due, recovery, git, auth, metrics]
             .into_iter()
             .flatten()
             .min()
@@ -2730,12 +2785,17 @@ pub fn safe_auth_target(executable: &Path) -> bool {
 impl eframe::App for Ide {
     fn logic(&mut self, ctx: &Gui, _frame: &mut eframe::Frame) {
         self.refresh();
-        if ctx.input(|input| input.viewport().close_requested())
-            && !self.close_ok
-            && self.has_pending_work()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.show_dialog(Dialog::Quit);
+        if ctx.input(|input| input.viewport().close_requested()) && !self.close_ok {
+            if self.has_active_work() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.show_dialog(Dialog::Quit);
+            } else if let Err(error) = self.flush_recovery() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.fail(error);
+                self.show_dialog(Dialog::Quit);
+            } else {
+                self.close_ok = true;
+            }
         }
     }
 
