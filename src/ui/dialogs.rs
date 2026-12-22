@@ -28,11 +28,11 @@ impl Ide {
                 Dialog::Switch(path) => {
                     ui.heading("Switch workspace?");
                     ui.label(path.display().to_string());
-                    ui.weak("Unsaved editor changes will be discarded. Active agent connections will close.");
+                    ui.weak("Oxide will keep unsaved edits for recovery. Active agent connections will close.");
                     if ui.button("Switch workspace").clicked() {
                         let result = self.open_workspace(path.clone());
+                        keep = result.is_err();
                         self.report(result);
-                        keep = false;
                     }
                 }
                 Dialog::Trust => {
@@ -272,13 +272,58 @@ impl Ide {
                         keep = false;
                     }
                 }
+                Dialog::Recover => {
+                    enum Action { Restore(usize), Compare(usize), Discard(usize) }
+                    ui.heading("Recover unsaved work");
+                    ui.label("Restore edits to the editor, compare them with disk, or discard the recovery copy.");
+                    let mut action = None;
+                    if let Some(journal) = &self.recovery {
+                        ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            for (index, backup) in journal.pending.iter().enumerate() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(backup.relative().display().to_string());
+                                    if primary(ui, "Restore").clicked() { action = Some(Action::Restore(index)); }
+                                    if ui.button("Compare").clicked() { action = Some(Action::Compare(index)); }
+                                    if ui.button("Discard").clicked() { action = Some(Action::Discard(index)); }
+                                });
+                            }
+                        });
+                    }
+                    match action {
+                        Some(Action::Restore(index)) => {
+                            let result = self.restore_recovery(index);
+                            self.report(result);
+                        }
+                        Some(Action::Compare(index)) => match self.compare_recovery(index) {
+                            Ok(diff) => { next = Some(diff); keep = false; }
+                            Err(error) => self.fail(error),
+                        },
+                        Some(Action::Discard(index)) => {
+                            let result = self.recovery.as_mut().unwrap().discard(index);
+                            self.report(result);
+                        }
+                        None => {}
+                    }
+                    keep &= self.recovery.as_ref().is_some_and(|journal| !journal.pending.is_empty());
+                }
+                Dialog::SaveCopy { source, name } => {
+                    ui.heading("Save a copy of the editor version");
+                    ui.label("Enter a path relative to the workspace.");
+                    let enter = text_field(ui, name, "Path", focus);
+                    if primary(ui, "Save copy").clicked() || enter {
+                        let result = self.save_conflict_copy(source, name);
+                        keep = result.is_err();
+                        self.report(result);
+                    }
+                }
                 Dialog::Quit => {
                     ui.heading("Quit Oxide?");
-                    ui.label("Unsaved editor changes will be discarded and active agents will disconnect.");
+                    ui.label("Oxide will keep unsaved edits for recovery. Active agents will disconnect.");
+                    if let Some(detail) = &self.detail { ui.weak(detail); }
                     if ui.button("Quit Oxide").clicked() {
-                        self.close_ok = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        keep = false;
+                        let result = self.keep_edits_and_quit();
+                        keep = result.is_err();
+                        self.report(result);
                     }
                 }
                 Dialog::Line { input } => {
@@ -356,7 +401,7 @@ impl Ide {
                         self.report(result);
                     }
                 }
-                Dialog::Diff { title, lines } => {
+                Dialog::Diff { title, lines } | Dialog::RecoveryDiff { title, lines } => {
                     ui.heading(title.as_str());
                     copy_diff(ui, lines);
                     diff_lines(ui, lines, ui.scope_id());
@@ -559,7 +604,11 @@ impl Ide {
             }
             if keep {
                 ui.separator();
-                let close = if matches!(dialog, Dialog::AgentUpdates) { "Later" } else { "Close" };
+                let close = match dialog {
+                    Dialog::AgentUpdates => "Later",
+                    Dialog::RecoveryDiff { .. } => "Back to recovery",
+                    _ => "Close",
+                };
                 if ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| ui.button(close)).inner.clicked() {
                     keep = false;
                 }
@@ -576,6 +625,8 @@ impl Ide {
             }
             if let Some(next) = next {
                 self.show_dialog(next);
+            } else if matches!(dialog, Dialog::RecoveryDiff { .. }) {
+                self.show_dialog(Dialog::Recover);
             }
         }
     }

@@ -8,6 +8,21 @@ Linux PSS apportions shared pages, while summed descendant RSS counts shared pag
 
 The original goals are empty IDE PSS at most 75 MB, typical project PSS at most 100 MB, idle CPU at most 0.5%, roughly one second warm startup, and a stripped executable around 30 MB or less.
 
+## Unsaved-buffer recovery
+
+Measured December 20, 2026 against `41a2abe` on the i9-13900KF, with the same Xvfb window and two llvmpipe threads for both release builds. Each row uses the median of three trials that alternated builds. Each trial opened the same Rust fixture, typed 24 characters over roughly 1.2 seconds, and waited for background work. The original file stayed untouched.
+
+| Metric | 96 KiB before → after | 10 MiB before → after |
+| --- | ---: | ---: |
+| Window startup | 41.4 → 40.9 ms | 40.9 → 41.1 ms |
+| First editor paint | 59.0 → 52.8 ms | 46.5 → 53.7 ms |
+| First key to paint | 31.3 → 25.4 ms | 12.6 → 6.9 ms |
+| Pre-open IDE PSS | 70.1 → 70.7 MiB | 70.1 → 70.6 MiB |
+| Dirty-buffer IDE PSS | 88.4 → 86.1 MiB | 86.5 → 86.9 MiB |
+| CPU during edit and checkpoint sample | 1,680 → 1,610 ms | 810 → 830 ms |
+
+Input and paint were sampled at roughly 6 ms intervals, and memory measurements varied between runs. Each 1.8-second idle sample recorded at most 20 ms of process CPU in either build. The 10 MiB recovery copy comprised one 10 MiB base file and a 32-byte checkpoint for the 24-character edit, plus small metadata files. Subsequent checkpoints replace the delta. The release binary grew from 29,919,152 to 30,007,280 bytes (+0.29%).
+
 ## Editable large files
 
 Measured December 20, 2026 against `264f216` on the same i9-13900KF and Linux 7.0.0-48, using Xvfb with two llvmpipe threads. Each entry is the median of three release-build runs with fresh app state and no agent process. The fixtures were the same 99,372-byte copy of `src/app.rs`, 1 MiB and 10 MiB of repeated Rust statements, and a 512 KiB Rust string on one line.

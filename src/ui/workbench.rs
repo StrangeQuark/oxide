@@ -393,6 +393,9 @@ impl Ide {
             return;
         };
         let doc = &mut self.docs[index];
+        let revision_at_start = doc.revision;
+        let mut clear_recovery = false;
+        let mut save_copy = None;
         let marks = self
             .editor_changes
             .as_ref()
@@ -439,15 +442,25 @@ impl Ide {
                         {
                             overwrite = true;
                         }
+                        if doc.dirty() && ui.button("Save a copy…").clicked() {
+                            let relative =
+                                doc.path.strip_prefix(&workspace.root).unwrap_or(&doc.path);
+                            save_copy = Some(Dialog::SaveCopy {
+                                source: doc.path.clone(),
+                                name: format!("{}.recovered", relative.display()),
+                            });
+                        }
                     });
                 });
             if let Some(text) = reload {
                 doc.forget_widget(ui.ctx());
                 doc.replace_from_disk(text);
                 doc.set_dirty(&workspace);
+                clear_recovery = true;
             }
             if overwrite {
                 result = doc.save(&workspace, true);
+                clear_recovery = result.is_ok();
             }
         }
         if let Some((query, replace)) = &mut self.find {
@@ -633,9 +646,20 @@ impl Ide {
                 overview.paint(ui, &output, output.inner, marks, false);
             }
         }
+        let changed = doc.revision != revision_at_start;
+        if clear_recovery {
+            let path = doc.path.clone();
+            result = result.and_then(|()| self.clear_recovery(&path));
+        }
+        if changed {
+            self.schedule_recovery();
+        }
         self.report(result);
         if let Some((title, lines)) = diff {
             self.show_dialog(Dialog::Diff { title, lines });
+        }
+        if let Some(dialog) = save_copy {
+            self.show_dialog(dialog);
         }
     }
 

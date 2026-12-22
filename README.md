@@ -42,6 +42,8 @@ Right-click an Explorer item to create, rename, move, delete, or copy its path. 
 
 Oxide automatically reloads saved buffers that change on disk. If a file also has unsaved changes, use the conflict controls to compare and choose the version to keep. You can edit UTF-8 files up to 16 MiB. For larger buffers and long lines, Oxide draws only the visible part of the file.
 
+Oxide keeps local recovery copies of unsaved editor changes while you work. When you reopen a workspace after quitting or a crash, use **Recover unsaved work** to compare, restore to a tab, or discard a copy. You can reopen this dialog from the **File** menu. If the disk version changed while you were away, **Save a copy…** preserves the editor version at a separate path.
+
 ## Agents and settings
 
 On Linux x86-64, **View → Agents** downloads and verifies the selected integration from its official distribution source. You can keep multiple integrations installed. From that dialog, disconnect an agent before selecting **Remove…** or **Update…**. Downloads live in the `agents` subdirectory of Oxide's state directory. Native Codex uses a separate sign-in for Oxide whether its executable is installed through Oxide or already available locally. Removal preserves your provider login and conversation history.
