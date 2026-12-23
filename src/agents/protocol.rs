@@ -870,6 +870,7 @@ async fn drive(
                             .send(Event::History {
                                 items,
                                 next: response.next_cursor,
+                                named: Default::default(),
                             })
                             .await;
                         Ok(())

@@ -48,7 +48,7 @@ impl AgentManager {
         lease: Option<std::fs::File>,
     ) -> Result<()> {
         let backend: &dyn AgentBackend = if codex {
-            &CodexBackend(CodexMode::Conversation)
+            &CodexBackend(CodexMode::Conversation, Vec::new())
         } else {
             &AcpBackend
         };
@@ -62,7 +62,22 @@ impl AgentManager {
         mode: CodexMode,
         lease: Option<std::fs::File>,
     ) -> Result<()> {
-        self.start_with(id, launch, &CodexBackend(mode), lease)
+        self.start_with(id, launch, &CodexBackend(mode, Vec::new()), lease)
+    }
+
+    pub fn start_codex_conversation(
+        &mut self,
+        id: u64,
+        launch: Launch,
+        initial_settings: Vec<(String, serde_json::Value)>,
+        lease: Option<std::fs::File>,
+    ) -> Result<()> {
+        self.start_with(
+            id,
+            launch,
+            &CodexBackend(CodexMode::Conversation, initial_settings),
+            lease,
+        )
     }
 
     fn start_with(

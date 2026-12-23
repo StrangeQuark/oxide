@@ -4,10 +4,19 @@ pub fn run() {
     use std::io::BufRead as _;
     let mut thread = String::new();
     let mode = std::env::var("OXIDE_FIXTURE_CODEX_ACCOUNT").unwrap_or_default();
+    let title_mode = std::env::var("OXIDE_FIXTURE_CODEX_TITLE").unwrap_or_default();
+    let draft_mode = std::env::var("OXIDE_FIXTURE_CODEX_DRAFT").unwrap_or_default();
+    let mut name = None::<String>;
+    let mut helper_requested = false;
+    let mut helper_started = false;
+    let mut helper_unsubscribed = false;
+    let mut title_turns = 0;
+    let mut pending_list = None;
     let store = (mode == "stored-login").then(|| {
         std::path::PathBuf::from(std::env::var_os("CODEX_HOME").unwrap()).join("fixture-account")
     });
-    let mut signed_in = matches!(mode.as_str(), "signed-in" | "empty-models")
+    let mut signed_in = !draft_mode.is_empty()
+        || matches!(mode.as_str(), "signed-in" | "empty-models")
         || store.as_ref().is_some_and(|path| path.is_file());
     let mut stale_account_reads = 0u8;
     let mut rate_limit_reads = 0;
@@ -17,6 +26,33 @@ pub fn run() {
         let id = &value["id"];
         let reply = |result| println!("{}", json!({"id":id,"result":result}));
         let notify = |method, params| println!("{}", json!({"method":method,"params":params}));
+        let list = |id: &Value, cwd: &Value, thread: &str, name: Option<&str>| {
+            println!(
+                "{}",
+                json!({"id":id,"result":{"data":[{"id":thread,"cwd":cwd,"name":name,
+                "preview":"Why does the workspace history show stale results?"}]}})
+            );
+        };
+        let finish_title = || {
+            let text = match title_mode.as_str() {
+                "invalid" => "not valid title JSON",
+                "wrong-language" => r#"{"title":"深入分析历史记录"}"#,
+                _ => r#"{"title":"Investigate stale workspace history"}"#,
+            };
+            notify(
+                "item/completed",
+                json!({
+                    "threadId":"title-helper","turnId":"title-turn",
+                    "item":{"type":"agentMessage","id":"title-output","text":text}
+                }),
+            );
+            notify(
+                "turn/completed",
+                json!({
+                    "threadId":"title-helper","turn":{"id":"title-turn","status":"completed"}
+                }),
+            );
+        };
         match value["method"].as_str() {
             Some("initialize") => reply(json!({"userAgent":"oxide-native-fixture"})),
             Some("initialized") => {}
@@ -85,8 +121,34 @@ pub fn run() {
                 reply(json!({}));
                 notify("account/updated", json!({"authMode":null}));
             }
+            Some("thread/start") if params["ephemeral"] == true => {
+                assert!(!helper_requested);
+                helper_requested = true;
+                if title_mode.is_empty() {
+                    println!(
+                        "{}",
+                        json!({"id":id,"error":{"code":-32601,"message":"Unsupported"}})
+                    );
+                    continue;
+                }
+                assert_eq!(title_turns, 1);
+                assert_eq!(params["isolatedDynamicTools"], true);
+                assert_eq!(params["approvalPolicy"], "never");
+                assert_eq!(params["permissions"], ":read-only");
+                assert_eq!(params["environments"], json!([]));
+                assert_eq!(params["dynamicTools"], json!([]));
+                assert_eq!(params["model"], "fixture-model");
+                reply(json!({
+                    "thread":{"id":"title-helper","ephemeral":true},
+                    "isolatedDynamicTools":title_mode != "unsupported",
+                    "approvalPolicy":"never","sandbox":{"type":"readOnly"}
+                }));
+            }
             Some("thread/start" | "thread/resume") => {
-                assert!(mode.is_empty(), "Account setup must not create a thread");
+                assert!(
+                    mode.is_empty() && draft_mode != "preview",
+                    "Account setup must not create a thread"
+                );
                 thread = params["threadId"]
                     .as_str()
                     .unwrap_or("fixture-thread")
@@ -99,6 +161,23 @@ pub fn run() {
                     json!({"thread":{"id":thread,"name":name},"model":"unavailable-configured-model","reasoningEffort":"high"}),
                 );
             }
+            Some("config/read") if !draft_mode.is_empty() => {
+                assert_eq!(params["includeLayers"], false);
+                reply(
+                    json!({"config":{"model":"fixture-configured","model_reasoning_effort":"high"}}),
+                );
+            }
+            Some("model/list") if draft_mode == "removed" => reply(json!({"data":[{
+                "model":"fixture-configured","displayName":"Configured Fixture",
+                "supportedReasoningEfforts":[{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"
+            }]})),
+            Some("model/list") if !draft_mode.is_empty() => reply(json!({"data":[
+                {"model":"fixture-configured","displayName":"Configured Fixture",
+                "supportedReasoningEfforts":[{"reasoningEffort":"high"}],"defaultReasoningEffort":"high"},
+                {"model":"fixture-alternate","displayName":"Alternate Fixture","isDefault":true,
+                "supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"}],
+                "defaultReasoningEffort":"low","serviceTiers":[{"id":"priority","name":"Fast","description":"1.5x speed"}]}
+            ]})),
             Some("model/list") if mode == "empty-models" => reply(json!({"data":[]})),
             Some("model/list") => reply(
                 json!({"data":[{"model":"fixture-model","displayName":"Fixture Model",
@@ -119,6 +198,39 @@ pub fn run() {
                     params["collaborationMode"]["settings"]["developer_instructions"].is_null()
                 );
                 reply(json!({}));
+            }
+            Some("turn/start") if params["threadId"] == "title-helper" => {
+                assert_ne!(title_mode, "unsupported");
+                assert_eq!(params["effort"], "low");
+                assert_eq!(
+                    params["input"],
+                    json!([{"type":"text","text":"Why does the workspace history show stale results?"}])
+                );
+                assert_eq!(params["outputSchema"]["required"], json!(["title"]));
+                helper_started = true;
+                notify(
+                    "turn/started",
+                    json!({"threadId":"title-helper","turn":{"id":"title-turn"}}),
+                );
+                if matches!(title_mode.as_str(), "invalid" | "named" | "wrong-language") {
+                    finish_title();
+                }
+                reply(json!({"turn":{"id":"title-turn","status":"inProgress"}}));
+                if title_mode == "success" && title_turns == 2 {
+                    finish_title();
+                }
+            }
+            Some("turn/start") if draft_mode == "conversation" => {
+                assert_eq!(params["threadId"], thread);
+                assert_eq!(params["model"], "fixture-alternate");
+                assert_eq!(params["effort"], "medium");
+                assert_eq!(params["serviceTierForTurn"], "priority");
+                assert_eq!(params["sandboxPolicy"]["type"], "readOnly");
+                reply(json!({"turn":{"id":"fixture-turn","status":"inProgress"}}));
+                notify(
+                    "turn/completed",
+                    json!({"threadId":thread,"turn":{"id":"fixture-turn","status":"completed"}}),
+                );
             }
             Some("turn/start") => {
                 assert_eq!(params["threadId"], thread);
@@ -160,6 +272,24 @@ pub fn run() {
                     "turn/started",
                     json!({"threadId":thread,"turn":{"id":"fixture-turn"}}),
                 );
+                if !title_mode.is_empty() {
+                    title_turns += 1;
+                    notify(
+                        "item/completed",
+                        json!({
+                            "threadId":thread,"turnId":"fixture-turn",
+                            "item":{"type":"agentMessage","id":format!("reply-{title_turns}"),"text":"Fixture reply","phase":"final_answer"}
+                        }),
+                    );
+                    notify(
+                        "turn/completed",
+                        json!({"threadId":thread,"turn":{"id":"fixture-turn","status":"completed"}}),
+                    );
+                    if title_mode == "success" && title_turns == 2 && helper_started {
+                        finish_title();
+                    }
+                    continue;
+                }
                 if prompt.starts_with("Create an AGENTS.md scaffold")
                     || matches!(
                         prompt,
@@ -233,8 +363,43 @@ pub fn run() {
             }
             Some("thread/name/set") => {
                 assert_eq!(params["threadId"], thread);
-                assert_eq!(params["name"], "Fixture title");
+                let title = params["name"].as_str().unwrap();
+                assert_eq!(
+                    title,
+                    if title_mode == "success" {
+                        assert!(helper_unsubscribed);
+                        "Investigate stale workspace history"
+                    } else {
+                        "Fixture title"
+                    }
+                );
+                name = Some(title.into());
                 reply(json!({}));
+                if title_mode == "success" {
+                    notify(
+                        "thread/name/updated",
+                        json!({"threadId":thread,"threadName":name}),
+                    );
+                }
+                if title_mode == "manual" && helper_started {
+                    finish_title();
+                }
+            }
+            Some("thread/read") => {
+                assert_eq!(params["threadId"], thread);
+                assert!(helper_unsubscribed);
+                if title_mode == "named" {
+                    name = Some("Renamed in another editor".into());
+                }
+                reply(json!({"thread":{"id":thread,"name":name}}));
+            }
+            Some("thread/list") => {
+                pending_list = Some((id.clone(), params["cwd"].clone()));
+            }
+            Some("thread/unsubscribe") => {
+                assert_eq!(params["threadId"], "title-helper");
+                helper_unsubscribed = true;
+                reply(json!({"status":"unsubscribed"}));
             }
             Some("mcpServerStatus/list") => {
                 assert_eq!(params["threadId"], thread);
@@ -281,6 +446,10 @@ pub fn run() {
                     {"id":"agent-item","type":"agentMessage","phase":"final_answer","text":"Saved Codex response"}
                 ]}]}),
             ),
+            Some("turn/interrupt") if params["threadId"] == "title-helper" => {
+                assert_eq!(params["turnId"], "title-turn");
+                reply(json!({}));
+            }
             Some("turn/interrupt") => {
                 assert_eq!(params["turnId"], "fixture-turn");
                 reply(json!({}));
@@ -352,6 +521,14 @@ pub fn run() {
                 );
             }
             _ => reply(json!({})),
+        }
+        let list_ready = match title_mode.as_str() {
+            "manual" => helper_started,
+            "invalid" | "unsupported" | "wrong-language" => helper_unsubscribed,
+            _ => true,
+        };
+        if list_ready && let Some((id, cwd)) = pending_list.take() {
+            list(&id, &cwd, &thread, name.as_deref());
         }
     }
 }

@@ -1,7 +1,7 @@
 use oxide_ide::{
     agents::{
         CodexMode,
-        backend::{Command, Launch},
+        backend::{Attachment, Command, Launch},
         events::{Decision, Event, MessagePhase, Role, Update},
         manager::AgentManager,
         session::Conversation,
@@ -36,6 +36,242 @@ fn launch(workspace: &Workspace, restore: Option<String>, account: &str) -> Laun
         restore,
         idle: None,
         terminal_auth: false,
+    }
+}
+
+#[tokio::test]
+async fn codex_draft_options_are_available_before_opening_and_used_on_the_first_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(dir.path()).unwrap();
+    let fixture = |mode: &str| {
+        let mut input = launch(&workspace, None, "");
+        input
+            .spec
+            .env
+            .insert("OXIDE_FIXTURE_CODEX_DRAFT".into(), mode.into());
+        input
+    };
+    let manager = || AgentManager::new(tokio::runtime::Handle::current(), Arc::new(|| {}));
+    let mut preview = manager();
+    preview
+        .start_codex_account(1, fixture("preview"), CodexMode::CheckAccount, None)
+        .unwrap();
+    assert!(matches!(event(&mut preview).await, Event::Process(_)));
+    assert!(matches!(event(&mut preview).await, Event::Connected { .. }));
+    let Event::CodexAccount(Some(mut draft)) = event(&mut preview).await else {
+        panic!("Expected options for the empty composer");
+    };
+    assert!(matches!(
+        event(&mut preview).await,
+        Event::Disconnected(None)
+    ));
+    assert!(
+        draft
+            .choices
+            .iter()
+            .any(|setting| setting.id == "model" && setting.current == "fixture-configured")
+    );
+    assert!(
+        draft
+            .choices
+            .iter()
+            .any(|setting| setting.id == "thought_level" && setting.current == "high")
+    );
+    draft.set("model", "fixture-alternate".into()).unwrap();
+    assert!(
+        draft
+            .choices
+            .iter()
+            .any(|setting| setting.id == "thought_level" && setting.current == "low")
+    );
+    draft.set("thought_level", "medium".into()).unwrap();
+    draft.set("fast", true.into()).unwrap();
+    draft.set("mode", "read-only".into()).unwrap();
+
+    let mut conversation = manager();
+    let values = draft.initial_values();
+    conversation
+        .start_codex_conversation(1, fixture("conversation"), values.clone(), None)
+        .unwrap();
+    assert!(matches!(event(&mut conversation).await, Event::Process(_)));
+    assert!(matches!(
+        event(&mut conversation).await,
+        Event::Connected { .. }
+    ));
+    let Event::Ready { settings, .. } = event(&mut conversation).await else {
+        panic!("Expected conversation ready with selected options");
+    };
+    for (id, value) in &values {
+        assert!(
+            settings
+                .iter()
+                .any(|setting| &setting.id == id && &setting.current == value)
+        );
+    }
+    conversation
+        .send(
+            1,
+            Command::Prompt {
+                text: "Check the first turn settings".into(),
+                attachments: vec![],
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        event(&mut conversation).await,
+        Event::PromptStarted(_)
+    ));
+    assert!(
+        matches!(event(&mut conversation).await, Event::PromptFinished(status) if status == "completed")
+    );
+
+    let mut stale = manager();
+    stale
+        .start_codex_conversation(1, fixture("removed"), values, None)
+        .unwrap();
+    assert!(matches!(event(&mut stale).await, Event::Process(_)));
+    assert!(matches!(event(&mut stale).await, Event::Connected { .. }));
+    assert!(
+        matches!(event(&mut stale).await, Event::Disconnected(Some(error)) if error.contains("selected settings"))
+    );
+}
+
+#[tokio::test]
+async fn automatic_codex_titles_use_an_isolated_background_turn_and_preserve_manual_names() {
+    const PROMPT: &str = "Why does the workspace history show stale results?";
+    const GENERATED: &str = "Investigate stale workspace history";
+    for scenario in [
+        "success",
+        "manual",
+        "named",
+        "invalid",
+        "unsupported",
+        "wrong-language",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let mut spec = launch(&workspace, None, "");
+        spec.spec
+            .env
+            .insert("OXIDE_FIXTURE_CODEX_TITLE".into(), scenario.into());
+        let mut manager = AgentManager::new(tokio::runtime::Handle::current(), Arc::new(|| {}));
+        manager.start_backend(1, spec, true, None).unwrap();
+        assert!(matches!(event(&mut manager).await, Event::Process(_)));
+        assert!(matches!(event(&mut manager).await, Event::Connected { .. }));
+        assert!(matches!(
+            event(&mut manager).await,
+            Event::Error {
+                auth_required: true,
+                ..
+            }
+        ));
+        manager
+            .send(1, Command::Authenticate("chatgpt".into()))
+            .unwrap();
+        assert!(matches!(event(&mut manager).await, Event::OpenLogin(_)));
+        let mut conversation = Conversation::new(1, "codex".into(), None);
+        let ready = event(&mut manager).await;
+        assert!(matches!(ready, Event::Ready { .. }));
+        conversation.apply(ready);
+        manager
+            .send(
+                1,
+                Command::Prompt {
+                    text: PROMPT.into(),
+                    attachments: vec![Attachment::Text {
+                        label: "Fixture attachment".into(),
+                        path: None,
+                        text: "Only the visible turn should receive this".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        let started = event(&mut manager).await;
+        assert!(matches!(started, Event::PromptStarted(_)));
+        conversation.apply(started);
+        let reply = event(&mut manager).await;
+        assert!(
+            matches!(&reply, Event::Update(Update::MessageComplete(message)) if message.text == "Fixture reply")
+        );
+        conversation.apply(reply);
+        let finished = event(&mut manager).await;
+        assert!(matches!(&finished, Event::PromptFinished(reason) if reason == "completed"));
+        conversation.apply(finished);
+        assert_eq!(conversation.title, PROMPT);
+        assert!(!conversation.busy);
+
+        if scenario == "success" {
+            manager
+                .send(
+                    1,
+                    Command::Prompt {
+                        text: "Check the cache too".into(),
+                        attachments: vec![],
+                    },
+                )
+                .unwrap();
+            let started = event(&mut manager).await;
+            assert!(matches!(started, Event::PromptStarted(_)));
+            conversation.apply(started);
+            let reply = event(&mut manager).await;
+            assert!(
+                matches!(&reply, Event::Update(Update::MessageComplete(message)) if message.text == "Fixture reply")
+            );
+            conversation.apply(reply);
+            let finished = event(&mut manager).await;
+            assert!(matches!(&finished, Event::PromptFinished(reason) if reason == "completed"));
+            conversation.apply(finished);
+            let title = event(&mut manager).await;
+            assert!(matches!(&title, Event::Update(Update::Title(title)) if title == GENERATED));
+            conversation.apply(title);
+            assert_eq!(conversation.title, GENERATED);
+            assert_eq!(conversation.transcript.messages.len(), 4);
+        } else if scenario == "manual" {
+            manager.send(1, Command::History(None)).unwrap();
+            assert!(matches!(event(&mut manager).await, Event::History { .. }));
+            manager
+                .send(
+                    1,
+                    Command::Prompt {
+                        text: "/rename Fixture title".into(),
+                        attachments: vec![],
+                    },
+                )
+                .unwrap();
+            let title = event(&mut manager).await;
+            assert!(
+                matches!(&title, Event::Update(Update::Title(title)) if title == "Fixture title")
+            );
+            conversation.apply(title);
+            assert!(matches!(
+                event(&mut manager).await,
+                Event::CodexCommandFinished { .. }
+            ));
+        } else if scenario == "named" {
+            let title = event(&mut manager).await;
+            assert!(
+                matches!(&title, Event::Update(Update::Title(title)) if title == "Renamed in another editor")
+            );
+            conversation.apply(title);
+        }
+
+        manager.send(1, Command::History(None)).unwrap();
+        let Event::History { items, named, .. } = event(&mut manager).await else {
+            panic!("Expected history after {scenario}");
+        };
+        assert_eq!(items.len(), 1);
+        let expected = match scenario {
+            "success" => GENERATED,
+            "manual" => "Fixture title",
+            "named" => "Renamed in another editor",
+            _ => PROMPT,
+        };
+        assert_eq!(items[0].title, expected);
+        assert_eq!(conversation.title, expected);
+        assert_eq!(
+            named.contains(&items[0].id),
+            matches!(scenario, "success" | "manual" | "named")
+        );
     }
 }
 
@@ -270,7 +506,7 @@ async fn account_setup_requires_login_and_usable_models_before_a_conversation() 
             ),
             _ => {
                 assert!(
-                    matches!(event(&mut manager).await, Event::CodexAccount(ready) if ready == (sign_in || account == "signed-in"))
+                    matches!(event(&mut manager).await, Event::CodexAccount(settings) if settings.is_some() == (sign_in || account == "signed-in"))
                 );
             }
         }
@@ -307,7 +543,7 @@ async fn native_codex_signs_out_and_can_sign_in_again() {
             ));
         }
         assert!(
-            matches!(event(&mut manager).await, Event::CodexAccount(signed_in) if signed_in == ready)
+            matches!(event(&mut manager).await, Event::CodexAccount(settings) if settings.is_some() == ready)
         );
         assert!(matches!(event(&mut manager).await, Event::Disconnected(_)));
         assert_eq!(home.join("fixture-account").exists(), ready);

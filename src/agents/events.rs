@@ -1,9 +1,10 @@
 use super::changes::FileChange;
+use super::codex::CodexDraftSettings;
 use crate::workspace::Edit;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     path::PathBuf,
 };
 use tokio::sync::oneshot;
@@ -189,7 +190,7 @@ pub enum Event {
     Process(u32),
     OpenLogin(String),
     CodexFinishingSignIn,
-    CodexAccount(bool),
+    CodexAccount(Option<CodexDraftSettings>),
     SignInRequired,
     AgentSignedOut,
     AgentFork(HistoryItem),
@@ -220,6 +221,7 @@ pub enum Event {
     History {
         items: Vec<HistoryItem>,
         next: Option<String>,
+        named: HashSet<String>,
     },
     Deleted(String),
     Question(Question),

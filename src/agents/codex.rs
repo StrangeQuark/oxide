@@ -20,6 +20,7 @@ use tokio::{
 use tokio_util::codec::{FramedRead, LinesCodec};
 
 mod slash;
+mod title;
 mod usage;
 pub(crate) use slash::{SLASH_COMMANDS, allowed_during_turn, slash_command};
 
@@ -31,17 +32,18 @@ pub enum CodexMode {
     SignOut,
 }
 
-pub struct CodexBackend(pub CodexMode);
+pub struct CodexBackend(pub CodexMode, pub Vec<(String, Value)>);
 
 impl AgentBackend for CodexBackend {
     fn run(&self, launch: Launch, handle: Handle) -> BoxFuture<'static, ()> {
         let mode = self.0;
+        let initial_settings = self.1.clone();
         Box::pin(async move {
             let events = handle.events.clone();
-            let reason = match run(launch, handle, mode).await {
-                Ok(ready) => {
-                    if let Some(ready) = ready {
-                        events.send(Event::CodexAccount(ready)).await;
+            let reason = match run(launch, handle, mode, initial_settings).await {
+                Ok(settings) => {
+                    if mode != CodexMode::Conversation {
+                        events.send(Event::CodexAccount(settings)).await;
                     }
                     None
                 }
@@ -61,7 +63,12 @@ impl AgentBackend for CodexBackend {
     }
 }
 
-async fn run(launch: Launch, handle: Handle, mode: CodexMode) -> Result<Option<bool>> {
+async fn run(
+    launch: Launch,
+    handle: Handle,
+    mode: CodexMode,
+    initial_settings: Vec<(String, Value)>,
+) -> Result<Option<CodexDraftSettings>> {
     let executable = launch.spec.executable_path(&launch.workspace.root)?;
     let home = launch.spec.env.get("CODEX_HOME");
     ensure!(
@@ -123,9 +130,10 @@ async fn run(launch: Launch, handle: Handle, mode: CodexMode) -> Result<Option<b
         starting_turn: false,
         images: None,
         context_usage: None,
+        titles: title::Titles::new(launch.restore.is_none()),
     };
     let result = tokio::select! {
-        result = drive(&mut wire, launch, handle, mode) => result,
+        result = drive(&mut wire, launch, handle, mode, &initial_settings) => result,
         _ = cancel.cancelled() => Ok(None),
     };
     if let Some(login) = wire.login.take() {
@@ -163,6 +171,7 @@ struct Wire {
     starting_turn: bool,
     images: Option<tempfile::TempDir>,
     context_usage: Option<usage::ContextUsage>,
+    titles: title::Titles,
 }
 
 impl Wire {
@@ -189,11 +198,16 @@ impl Wire {
         }
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    async fn send_request(&mut self, method: &str, params: Value) -> Result<u64> {
         self.id += 1;
         let id = self.id;
         self.send(json!({"id":id,"method":method,"params":params}))
             .await?;
+        Ok(id)
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.send_request(method, params).await?;
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let response = match self.next().await? {
@@ -217,6 +231,9 @@ impl Wire {
     }
 
     async fn dispatch(&mut self, frame: Value) -> Result<()> {
+        if self.dispatch_title(&frame).await? {
+            return Ok(());
+        }
         let Some(method) = frame["method"].as_str() else {
             return Ok(());
         };
@@ -239,7 +256,10 @@ impl Wire {
                 if self.thread.is_some()
                     && params["threadId"].as_str() == self.thread.as_deref() =>
             {
-                if let Some(name) = field(params, "threadName") {
+                if let Some(name) =
+                    field(params, "threadName").filter(|name| !name.trim().is_empty())
+                {
+                    self.cancel_title().await?;
                     self.update(Update::Title(name)).await;
                 }
             }
@@ -257,6 +277,7 @@ impl Wire {
                 self.images = None;
                 self.approvals.clear();
                 let turn = &params["turn"];
+                self.titles.complete_prompt(turn["status"] == "completed");
                 self.events
                     .send(Event::PromptFinished(
                         turn["status"].as_str().unwrap_or("finished").into(),
@@ -600,7 +621,8 @@ async fn drive(
     launch: Launch,
     mut handle: Handle,
     mode: CodexMode,
-) -> Result<Option<bool>> {
+    initial_settings: &[(String, Value)],
+) -> Result<Option<CodexDraftSettings>> {
     let init = wire
         .request(
             "initialize",
@@ -643,7 +665,7 @@ async fn drive(
             account.get("account").is_some_and(Value::is_null),
             "Codex did not confirm sign-out"
         );
-        return Ok(Some(false));
+        return Ok(None);
     }
     let mut config = Settings::default();
     let mut ready = false;
@@ -661,9 +683,13 @@ async fn drive(
     };
     if account_ready || mode == CodexMode::CheckAccount {
         if mode != CodexMode::Conversation {
-            return Ok(Some(account_ready));
+            return if account_ready {
+                draft_settings(wire, &launch, config).await.map(Some)
+            } else {
+                Ok(None)
+            };
         }
-        setup(wire, &launch, &mut config).await?;
+        setup(wire, &launch, &mut config, initial_settings).await?;
         ready = true;
     } else if mode == CodexMode::SignIn {
         login(wire).await?;
@@ -677,7 +703,10 @@ async fn drive(
     }
     let mut deadline = tokio::time::Instant::now();
     loop {
+        wire.start_title_if_ready(&launch.workspace.root, &config)
+            .await?;
         let idle = launch.idle.unwrap_or(Duration::from_secs(365 * 86400));
+        let title_deadline = wire.titles.deadline;
         let event = tokio::select! {
             message = wire.next() => {
                 let message = match message? {
@@ -695,13 +724,13 @@ async fn drive(
                         wait_for_chatgpt_account(wire).await?;
                         config.models = models(wire).await?;
                         if mode == CodexMode::SignIn {
-                            return Ok(Some(true));
+                            return draft_settings(wire, &launch, config).await.map(Some);
                         }
                         if ready {
                             let id = wire.thread.clone().context("Codex session is missing")?;
                             wire.events.send(Event::Ready { id, replace_history: false, settings: config.choices() }).await;
                         } else {
-                            setup(wire, &launch, &mut config).await?;
+                            setup(wire, &launch, &mut config, initial_settings).await?;
                             ready = true;
                         }
                     } else {
@@ -715,6 +744,10 @@ async fn drive(
                 continue;
             }
             command = handle.commands.recv() => command,
+            _ = tokio::time::sleep_until(title_deadline.unwrap_or(deadline)), if title_deadline.is_some() => {
+                wire.cancel_title().await?;
+                continue;
+            }
             _ = tokio::time::sleep_until(deadline + idle), if wire.turn.is_none() && !wire.starting_turn && wire.login.is_none() => return Ok(None),
             _ = tokio::time::sleep_until(deadline + Duration::from_secs(300)), if wire.login.is_some() => {
                 if let Some(id) = wire.login.take() {
@@ -835,6 +868,36 @@ async fn models(wire: &mut Wire) -> Result<Vec<Value>> {
     Ok(models)
 }
 
+async fn draft_settings(
+    wire: &mut Wire,
+    launch: &Launch,
+    mut settings: Settings,
+) -> Result<CodexDraftSettings> {
+    let response = wire
+        .request(
+            "config/read",
+            json!({"cwd":launch.workspace.root,"includeLayers":false}),
+        )
+        .await
+        .unwrap_or_default();
+    let config = &response["config"];
+    settings.adopt_thread_model(&json!({
+        "model":config["model"],
+        "serviceTier": config["service_tier"],
+    }))?;
+    if let Some(effort) = field(config, "model_reasoning_effort")
+        && settings
+            .efforts()
+            .any(|choice| choice["reasoningEffort"] == effort.as_str())
+    {
+        settings.effort = Some(effort);
+    }
+    Ok(CodexDraftSettings {
+        choices: settings.choices(),
+        settings,
+    })
+}
+
 async fn login(wire: &mut Wire) -> Result<()> {
     let response = wire
         .request(
@@ -863,7 +926,12 @@ async fn login(wire: &mut Wire) -> Result<()> {
     Ok(())
 }
 
-async fn setup(wire: &mut Wire, launch: &Launch, settings: &mut Settings) -> Result<()> {
+async fn setup(
+    wire: &mut Wire,
+    launch: &Launch,
+    settings: &mut Settings,
+    initial_settings: &[(String, Value)],
+) -> Result<()> {
     let response = if let Some(id) = &launch.restore {
         wire.request(
             "thread/resume",
@@ -876,10 +944,19 @@ async fn setup(wire: &mut Wire, launch: &Launch, settings: &mut Settings) -> Res
     };
     let id = field(&response["thread"], "id").context("Codex did not return a thread ID")?;
     wire.thread = Some(id.clone());
-    if let Some(name) = field(&response["thread"], "name") {
+    if let Some(name) = field(&response["thread"], "name").filter(|name| !name.trim().is_empty()) {
+        wire.cancel_title().await?;
         wire.update(Update::Title(name)).await;
     }
     settings.adopt_thread_model(&response)?;
+    if launch.restore.is_none() && !initial_settings.is_empty() {
+        settings.fast = Some(false);
+        for (id, value) in initial_settings {
+            settings
+                .set(id, value.clone())
+                .context("The selected settings for the new Codex conversation are unavailable")?;
+        }
+    }
     let mut replay = false;
     if launch.restore.is_some()
         && let Ok(history) = wire
@@ -973,6 +1050,7 @@ async fn prompt(
             }
         }
     }
+    wire.titles.note_prompt(input_text);
     wire.events.send(Event::PromptStarted(text)).await;
     wire.starting_turn = true;
     wire.images = images;
@@ -1011,6 +1089,9 @@ async fn prompt(
         }
     }
     let result = wire.request("turn/start", params).await;
+    if result.is_err() {
+        wire.titles.complete_prompt(false);
+    }
     if wire.starting_turn {
         wire.starting_turn = false;
         if let Ok(response) = &result {
@@ -1030,6 +1111,7 @@ async fn history(wire: &mut Wire, launch: &Launch, cursor: Option<String>) -> Re
         "cursor":cursor,"sourceKinds":["appServer","vscode","cli"]}),
         )
         .await?;
+    let mut named = std::collections::HashSet::new();
     let items = response["data"]
         .as_array()
         .into_iter()
@@ -1041,20 +1123,24 @@ async fn history(wire: &mut Wire, launch: &Launch, cursor: Option<String>) -> Re
                 .is_some_and(|cwd| Path::new(cwd) == launch.workspace.root)
         })
         .filter_map(|thread| {
+            let id = field(thread, "id")?;
+            let name = thread["name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty());
+            if name.is_some() {
+                named.insert(id.clone());
+            }
             Some(HistoryItem {
                 agent: launch.spec.id.clone(),
                 workspace: launch.workspace.root.clone(),
-                id: field(thread, "id")?,
+                id,
                 title: conversation_title(
-                    thread["name"]
-                        .as_str()
-                        .filter(|name| !name.trim().is_empty())
-                        .or_else(|| {
-                            thread["preview"]
-                                .as_str()
-                                .filter(|preview| !preview.trim().is_empty())
-                        })
-                        .unwrap_or("Codex conversation"),
+                    name.or_else(|| {
+                        thread["preview"]
+                            .as_str()
+                            .filter(|preview| !preview.trim().is_empty())
+                    })
+                    .unwrap_or("Codex conversation"),
                 ),
                 native_codex: true,
                 local_title: false,
@@ -1067,12 +1153,13 @@ async fn history(wire: &mut Wire, launch: &Launch, cursor: Option<String>) -> Re
         .send(Event::History {
             items,
             next: field(&response, "nextCursor"),
+            named,
         })
         .await;
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 enum Access {
     ReadOnly,
     #[default]
@@ -1080,7 +1167,7 @@ enum Access {
     Full,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Settings {
     model: Option<String>,
     effort: Option<String>,
@@ -1088,6 +1175,28 @@ struct Settings {
     access: Access,
     fast: Option<bool>,
     plan: bool,
+}
+
+#[derive(Debug)]
+pub struct CodexDraftSettings {
+    settings: Settings,
+    pub choices: Vec<Setting>,
+}
+
+impl CodexDraftSettings {
+    pub fn set(&mut self, id: &str, value: Value) -> Result<()> {
+        self.settings.set(id, value)?;
+        self.choices = self.settings.choices();
+        Ok(())
+    }
+
+    pub fn initial_values(&self) -> Vec<(String, Value)> {
+        self.choices
+            .iter()
+            .filter(|setting| !setting.current.is_null())
+            .map(|setting| (setting.id.clone(), setting.current.clone()))
+            .collect()
+    }
 }
 
 impl Settings {

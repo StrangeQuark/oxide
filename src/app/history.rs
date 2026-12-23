@@ -54,6 +54,23 @@ impl History {
             .is_some_and(|ids| ids.contains(id))
     }
 
+    pub fn merge_listed(&mut self, item: HistoryItem, named: bool) -> Option<&HistoryItem> {
+        if self.was_removed(&item.workspace, &item.agent, &item.id) {
+            return None;
+        }
+        if let Some(index) = self.entries.iter().position(|entry| {
+            entry.agent == item.agent && entry.id == item.id && entry.workspace == item.workspace
+        }) {
+            let existing = &mut self.entries[index];
+            if named && !existing.local_title {
+                existing.title = item.title;
+            }
+            return Some(existing);
+        }
+        self.entries.push_front(item);
+        self.entries.front()
+    }
+
     pub fn trim(&mut self) {
         self.entries.truncate(MAX_HISTORY);
         let mut size = 0;
@@ -146,6 +163,50 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::events::{Message, Role};
+
+    #[test]
+    fn saved_agent_titles_refresh_cached_history_without_replacing_transcripts() {
+        let state = tempfile::tempdir().unwrap();
+        let workspace = state.path().join("workspace");
+        let item = HistoryItem {
+            workspace: workspace.clone(),
+            agent: "codex".into(),
+            id: "session".into(),
+            title: "First prompt".into(),
+            resumable: true,
+            native_codex: true,
+            local_title: false,
+            messages: VecDeque::new(),
+        };
+        let mut history = History::default();
+        let mut cached = item.clone();
+        cached
+            .messages
+            .push_back(Message::new(Role::User, "First prompt".into(), None));
+        history.entries.push_back(cached);
+        let mut named = item.clone();
+        named.title = "Generated title".into();
+        let entry = history.merge_listed(named.clone(), true).unwrap();
+        assert_eq!(entry.title, "Generated title");
+        assert_eq!(entry.messages[0].text, "First prompt");
+
+        assert_eq!(
+            history.merge_listed(item, false).unwrap().title,
+            "Generated title"
+        );
+        history.entries[0].title = "Manually named".into();
+        history.entries[0].local_title = true;
+        assert_eq!(
+            history.merge_listed(named.clone(), true).unwrap().title,
+            "Manually named"
+        );
+
+        history
+            .remove(state.path(), &workspace, "codex", Some("session"))
+            .unwrap();
+        assert!(history.merge_listed(named, true).is_none());
+    }
 
     #[test]
     fn removals_survive_reload_and_stale_windows_and_stay_in_scope() {
