@@ -6,7 +6,7 @@ use crate::{
         CodexMode,
         backend::{Attachment, Command, Launch},
         changes::FileChange,
-        codex::{allowed_during_turn, slash_command},
+        codex::{CodexDraftSettings, allowed_during_turn, slash_command},
         commands::{
             AvailableCommands, editor_command, model_setting, resolve_editor_command, split_command,
         },
@@ -267,6 +267,7 @@ pub struct Ide {
     pub agent_updates: BTreeMap<String, install::Release>,
     agent_update_prompt: bool,
     pub codex_account: CodexAccount,
+    pub codex_draft_settings: Option<CodexDraftSettings>,
     connect_after_folder: Option<String>,
     ctx: Gui,
     pub runtime: Runtime,
@@ -361,6 +362,7 @@ impl Ide {
             agent_updates: BTreeMap::new(),
             agent_update_prompt: false,
             codex_account: CodexAccount::Unchecked,
+            codex_draft_settings: None,
             connect_after_folder: None,
             ctx,
             runtime,
@@ -519,6 +521,7 @@ impl Ide {
         self.record_files();
         self.manager.close_all();
         self.codex_account = CodexAccount::Unchecked;
+        self.codex_draft_settings = None;
         self.work_abort.cancel();
         self.stop_search.cancel();
         self.work_abort = CancellationToken::new();
@@ -1255,6 +1258,11 @@ impl Ide {
         let mut conversation = Conversation::new(key, profile.clone(), entry.as_ref());
         if entry.is_none() {
             conversation.draft.ide_context = self.new_draft.ide_context;
+            if profile == "codex"
+                && let Some(settings) = &self.codex_draft_settings
+            {
+                conversation.initial_codex_settings = settings.initial_values();
+            }
         }
         if send_draft {
             conversation.draft = std::mem::take(&mut self.new_draft);
@@ -1325,18 +1333,23 @@ impl Ide {
                     .min(365 * 86400),
             )
         });
-        let result = self.manager.start_backend(
-            key,
-            Launch {
-                spec,
-                workspace,
-                restore: thread.session.clone(),
-                idle,
-                terminal_auth,
-            },
-            native,
-            lease,
-        );
+        let launch = Launch {
+            spec,
+            workspace,
+            restore: thread.session.clone(),
+            idle,
+            terminal_auth,
+        };
+        let result = if native {
+            self.manager.start_codex_conversation(
+                key,
+                launch,
+                thread.initial_codex_settings.clone(),
+                lease,
+            )
+        } else {
+            self.manager.start_backend(key, launch, false, lease)
+        };
         if result.is_ok() {
             thread.native_codex = native;
             thread.error = None;
@@ -2105,7 +2118,9 @@ impl Ide {
     fn apply_agent(&mut self, key: u64, event: Event) {
         if self.codex_account.connection() == Some(key) {
             match event {
-                Event::CodexAccount(ready) => {
+                Event::CodexAccount(settings) => {
+                    let ready = settings.is_some();
+                    self.codex_draft_settings = settings;
                     if ready && matches!(self.codex_account, CodexAccount::FinishingSignIn(_)) {
                         self.status = "Codex signed in".into();
                         if self.agent == "codex" {
@@ -2257,18 +2272,18 @@ impl Ide {
                     form: BTreeMap::new(),
                 });
             }
-            Event::History { items, next } => {
+            Event::History { items, next, named } => {
                 for item in items {
-                    if !self
-                        .history
-                        .was_removed(&item.workspace, &item.agent, &item.id)
-                        && !self.history.entries.iter().any(|entry| {
-                            entry.agent == item.agent
-                                && entry.id == item.id
-                                && entry.workspace == item.workspace
+                    let has_name = named.contains(&item.id);
+                    if let Some(entry) = self.history.merge_listed(item, has_name)
+                        && has_name
+                        && let Some(open) = self.conversations.iter_mut().find(|thread| {
+                            thread.profile == entry.agent
+                                && thread.session.as_ref() == Some(&entry.id)
                         })
+                        && !open.local_title
                     {
-                        self.history.entries.push_front(item);
+                        open.title.clone_from(&entry.title);
                     }
                 }
                 self.history.trim();
@@ -2375,6 +2390,7 @@ impl Ide {
                             self.agent_updates.remove(&operation.id);
                             if operation.id == "codex" {
                                 self.codex_account = CodexAccount::Unchecked;
+                                self.codex_draft_settings = None;
                             }
                             self.status = if operation.removing {
                                 "Agent removed"

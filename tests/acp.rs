@@ -184,7 +184,8 @@ async fn negotiation_authentication_list_and_settings() {
         Event::Update(Update::Mode(mode)) if mode == "edit")
     );
     test.send(1, Command::History(None));
-    let Event::History { items, next } = test.wait(1, |e| matches!(e, Event::History { .. })).await
+    let Event::History { items, next, .. } =
+        test.wait(1, |e| matches!(e, Event::History { .. })).await
     else {
         unreachable!()
     };

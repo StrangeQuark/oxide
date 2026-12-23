@@ -309,6 +309,7 @@ pub(super) async fn run(
                 !argument.is_empty() && argument.chars().count() <= 160,
                 "Enter a conversation name of up to 160 characters after /rename"
             );
+            wire.cancel_title().await?;
             wire.request(
                 "thread/name/set",
                 json!({"threadId":thread,"name":argument}),

@@ -226,6 +226,7 @@ pub struct Conversation {
     pub capabilities: Option<Capabilities>,
     pub auth: Vec<Auth>,
     pub settings: Vec<Setting>,
+    pub initial_codex_settings: Vec<(String, Value)>,
     pub usage: Option<SessionUsage>,
     pub error: Option<String>,
     pub online: bool,
@@ -313,6 +314,7 @@ impl Conversation {
             capabilities: None,
             auth: Vec::new(),
             settings: Vec::new(),
+            initial_codex_settings: Vec::new(),
             usage: None,
             error: None,
             online: false,
@@ -391,6 +393,7 @@ impl Conversation {
                 settings,
             } => {
                 self.session = Some(id);
+                self.initial_codex_settings.clear();
                 self.ready = true;
                 self.auth_required = false;
                 self.signing_in = false;

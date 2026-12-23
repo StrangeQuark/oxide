@@ -363,7 +363,10 @@ impl Ide {
         }
         let thread = index.map(|index| &mut self.conversations[index]);
         let native = thread.as_ref().map_or(native, |thread| thread.native_codex);
-        let ready = thread.as_ref().is_none_or(|thread| thread.ready);
+        let draft_settings = self.codex_draft_settings.as_ref().filter(|_| native);
+        let ready = thread
+            .as_ref()
+            .map_or(!native || draft_settings.is_some(), |thread| thread.ready);
         let online = thread.as_ref().is_none_or(|thread| thread.online);
         let busy = thread.as_ref().is_some_and(|thread| thread.busy);
         let available = AvailableCommands {
@@ -385,7 +388,13 @@ impl Ide {
                 thread.settings.as_slice(),
                 thread.slash.as_slice(),
             ),
-            None => (&mut self.new_draft, [].as_slice(), [].as_slice()),
+            None => (
+                &mut self.new_draft,
+                draft_settings
+                    .map(|settings| settings.choices.as_slice())
+                    .unwrap_or_default(),
+                [].as_slice(),
+            ),
         };
         let mut action = None;
         let mut needs_files = false;
@@ -516,7 +525,7 @@ impl Ide {
                         action = Some(Action::Send);
                     }
 
-                    if ready && let Some(key) = key {
+                    if ready {
                         if let Some(setting_action) = model_picker(ui, key, settings, !busy, open_model_picker) {
                             action = Some(setting_action);
                         }
@@ -606,6 +615,12 @@ impl Ide {
             }
             (Some(key), Action::Setting(id, value)) => {
                 self.send_agent(key, Command::Setting { id, value })
+            }
+            (None, Action::Setting(id, value)) => {
+                if let Some(settings) = &mut self.codex_draft_settings {
+                    let result = settings.set(&id, value);
+                    self.report(result);
+                }
             }
             (Some(key), Action::Image) => self.choose_image(key),
             (Some(key), Action::ReviewChanges { turn, file }) => {
@@ -1478,7 +1493,7 @@ fn setting_label(setting: &Setting) -> &str {
 
 fn model_picker(
     ui: &mut Ui,
-    key: u64,
+    key: Option<u64>,
     settings: &[Setting],
     enabled: bool,
     open: bool,
@@ -1598,7 +1613,12 @@ fn model_picker(
         .and_then(|response| response.inner)
 }
 
-fn setting_picker(ui: &mut Ui, key: u64, setting: &Setting, enabled: bool) -> Option<Action> {
+fn setting_picker(
+    ui: &mut Ui,
+    key: Option<u64>,
+    setting: &Setting,
+    enabled: bool,
+) -> Option<Action> {
     let width = match setting.category.as_str() {
         "model" => 94.0,
         "thought_level" => 54.0,
@@ -1629,27 +1649,8 @@ fn setting_picker(ui: &mut Ui, key: u64, setting: &Setting, enabled: bool) -> Op
 }
 
 fn render_message(ui: &mut Ui, text: &str, action: &mut Option<Action>) {
-    const PREVIEW: usize = 6 * 1024;
     let mut link = None;
-    if text.len() > PREVIEW {
-        let start = text.ceil_char_boundary(text.len() - PREVIEW);
-        let start = text[start..]
-            .find('\n')
-            .map_or(start, |offset| start + offset + 1);
-        let full = egui::CollapsingHeader::new("Full cached message").show(ui, |ui| {
-            ScrollArea::vertical()
-                .id_salt("expanded-message")
-                .max_height(300.0)
-                .show(ui, |ui| markdown::render(ui, text, &mut link));
-        });
-        full.header_response
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if full.body_response.is_none() {
-            markdown::render(ui, &text[start..], &mut link);
-        }
-    } else {
-        markdown::render(ui, text, &mut link);
-    }
+    markdown::render(ui, text, &mut link);
     if let Some(link) = link {
         *action = Some(Action::Link(link));
     }

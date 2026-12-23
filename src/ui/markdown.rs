@@ -119,9 +119,8 @@ pub fn render(ui: &mut Ui, markdown: &str, link: &mut Option<String>) {
                         let job = ui.ctx().memory_mut(|memory| {
                             memory.caches.cache::<CodeCache>().get(key).clone()
                         });
-                        ScrollArea::both()
+                        ScrollArea::horizontal()
                             .id_salt(("markdown-code", index))
-                            .max_height(245.0)
                             .show(ui, |ui| {
                                 ui.add(egui::Label::new((*job).clone()).extend());
                             });
@@ -157,9 +156,6 @@ fn parse(markdown: &str) -> Vec<Block> {
         }
     };
     for event in parser {
-        if blocks.len() >= 120 {
-            break;
-        }
         match event {
             Event::Start(Tag::Heading { .. }) => {
                 flush(&mut blocks, &mut words, heading);
@@ -280,4 +276,58 @@ fn parse(markdown: &str) -> Vec<Block> {
     }
     flush(&mut blocks, &mut words, heading);
     blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Pos2, RawInput, Rect, Vec2};
+
+    #[test]
+    fn long_markdown_preserves_both_ends_and_fenced_diagrams() {
+        let diagram = "IDE\n └─ Agent Manager\n     ├─ Codex\n     └─ ACP\n";
+        let paragraph = "Additional architecture notes for the repository.\n\n";
+        let markdown = format!(
+            "Review start\n\n```text\n{diagram}```\n\n{}Review end",
+            paragraph.repeat(160)
+        );
+        let blocks = parse(&markdown);
+        assert!(matches!(&blocks[0], Block::Flow { words, .. } if words[0].text == "Review start"));
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|block| matches!(block, Block::Code { content, .. } if content == diagram))
+                .count(),
+            1
+        );
+        assert!(
+            matches!(&blocks[blocks.len() - 2], Block::Flow { words, .. } if words[0].text == "Review end")
+        );
+    }
+
+    #[test]
+    fn the_transcript_scrolls_past_the_full_code_block() {
+        let ctx = egui::Context::default();
+        let wide_line = "Branch ────────────── ".repeat(8);
+        let diagram = format!(
+            "```text\n{wide_line}\n{}```\n\nAfter the diagram",
+            "└─ Provider\n".repeat(24)
+        );
+        let viewport = Vec2::new(440.0, 220.0);
+        let mut content_size = Vec2::ZERO;
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, viewport)),
+                ..Default::default()
+            },
+            |ui| {
+                content_size = ScrollArea::vertical()
+                    .show(ui, |ui| render(ui, &diagram, &mut None))
+                    .content_size;
+            },
+        );
+        output.textures_delta.clear();
+        assert!(content_size.y >= 25.0 * 19.0, "{content_size:?}");
+        assert!(content_size.x <= viewport.x, "{content_size:?}");
+    }
 }
