@@ -21,8 +21,20 @@ impl Ide {
         };
         let mut keep = true;
         let mut next = None;
-        let response = Modal::new(egui::Id::unique("workbench-dialog")).show(ctx, |ui| {
-            ui.set_width(ui.ctx().content_rect().width().mul_add(0.66, 0.0).clamp(415.0, 875.0));
+        let history_confirmation = matches!(dialog, Dialog::RemoveHistory { .. });
+        let modal = if history_confirmation {
+            Modal::new(egui::Id::unique("history-confirmation"))
+                .frame(egui::Frame::popup(&ctx.style_of(ctx.theme())).inner_margin(16))
+        } else {
+            Modal::new(egui::Id::unique("workbench-dialog"))
+        };
+        let response = modal.show(ctx, |ui| {
+            let viewport_width = ctx.content_rect().width();
+            ui.set_width(if history_confirmation {
+                360.0_f32.min((viewport_width - 48.0).max(0.0))
+            } else {
+                viewport_width.mul_add(0.66, 0.0).clamp(415.0, 875.0)
+            });
             let focus = std::mem::take(&mut self.focus_dialog);
             match &mut dialog {
                 Dialog::Switch(path) => {
@@ -486,13 +498,36 @@ impl Ide {
                         keep = false;
                     }
                 }
-                Dialog::DeleteSession(key, id) => {
-                    ui.heading("Delete agent conversation?");
-                    ui.label("The agent will remove this session from its history.");
-                    if ui.button("Delete conversation").clicked() {
-                        self.send_agent(*key, Command::Delete(id.clone()));
-                        keep = false;
-                    }
+                Dialog::RemoveHistory { workspace, agent, entry, provider } => {
+                    let confirm = if let Some((_, title)) = entry.as_ref() {
+                        ui.heading("Delete conversation?");
+                        ui.label(RichText::new(title.as_str()).strong());
+                        ui.weak("Remove this conversation from Oxide history.");
+                        "Delete conversation"
+                    } else {
+                        ui.heading("Clear all history?");
+                        ui.label("Remove all saved Oxide conversations for this agent and workspace.");
+                        "Clear all history"
+                    };
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                        let confirm = RichText::new(confirm).color(diff_color(ui, similar::ChangeTag::Delete));
+                        if ui.button(confirm).clicked() {
+                            let result = self.remove_history(workspace, agent, entry.as_ref().map(|(id, _)| id.as_str()));
+                            keep = result.is_err();
+                            self.report(result);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                        if let (Some(key), Some((id, _))) = (provider, entry)
+                            && ui.button("Delete from agent too").clicked()
+                        {
+                            let result = self.manager.send(*key, Command::Delete(id.clone()));
+                            keep = result.is_err();
+                            self.report(result);
+                        }
+                    });
                 }
                 Dialog::CodexInfo { title, text } => {
                     ui.heading(*title);
@@ -602,7 +637,7 @@ impl Ide {
                     }
                 }
             }
-            if keep {
+            if keep && !history_confirmation {
                 ui.separator();
                 let close = match dialog {
                     Dialog::AgentUpdates => "Later",
