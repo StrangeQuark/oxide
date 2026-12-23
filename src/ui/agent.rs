@@ -206,11 +206,10 @@ impl Ide {
                                 && !thread.ready
                                 && (thread.error.is_none() || !thread.auth.is_empty())))
                 });
-            if needs_codex_account || connecting.is_some() {
-                return;
-            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if native
+                let available = !needs_codex_account && connecting.is_none();
+                if available
+                    && native
                     && ui
                         .add_enabled(
                             !self
@@ -226,7 +225,8 @@ impl Ide {
                     self.report(result);
                     needs_codex_account = self.codex_account_needed();
                 }
-                if !native
+                if available
+                    && !native
                     && let Some(key) = self.thread
                     && let Some(thread) = self
                         .thread_index(key)
@@ -251,11 +251,17 @@ impl Ide {
                 if ui.selectable_label(self.history_open, "History").clicked() {
                     self.history_open = !self.history_open;
                 }
-                start = ui
-                    .add_enabled(self.workspace.is_some(), Button::new("+ New"))
-                    .clicked();
+                start = available
+                    && ui
+                        .add_enabled(self.workspace.is_some(), Button::new("+ New"))
+                        .clicked();
             });
         });
+        if self.history_open && (needs_codex_account || connecting.is_some()) {
+            ui.separator();
+            self.history_panel(ui, false);
+            return;
+        }
         if needs_codex_account {
             ui.separator();
             self.codex_account_panel(ui);
@@ -765,6 +771,7 @@ impl Ide {
         let root = self.workspace.as_ref().map(|workspace| &workspace.root);
         let histories: Vec<_> = self
             .history
+            .entries
             .iter()
             .filter(|entry| root == Some(&entry.workspace) && entry.agent == self.agent)
             .filter(|entry| {
@@ -775,14 +782,18 @@ impl Ide {
         if recent && histories.is_empty() {
             return;
         }
-        heading(
-            ui,
-            if recent {
-                "Recent conversations"
-            } else {
-                "Conversation history"
-            },
-        );
+        let clear = if recent {
+            heading(ui, "Recent conversations");
+            false
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                heading(ui, "Conversation history");
+                ui.add_enabled(!histories.is_empty(), Button::new("Clear All History"))
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+            })
+            .inner
+        };
         let mut open: Option<HistoryItem> = None;
         let mut delete = None;
         let mut list = None;
@@ -811,7 +822,7 @@ impl Ide {
             .id_salt(("history-list", recent))
             .show(ui, |ui| {
                 for entry in histories {
-                    let deletable = connected.filter(|thread| {
+                    let provider = connected.filter(|thread| {
                         thread.capabilities.as_ref().is_some_and(|caps| caps.delete)
                             && !self.conversations.iter().any(|open| {
                                 open.session.as_ref() == Some(&entry.id)
@@ -819,8 +830,7 @@ impl Ide {
                             })
                     });
                     ui.horizontal(|ui| {
-                        let width =
-                            ui.available_width() - if deletable.is_some() { 32.0 } else { 0.0 };
+                        let width = ui.available_width() - 44.0;
                         let title = ui
                             .scope(|ui| {
                                 ui.set_max_width(width.max(80.0));
@@ -830,17 +840,35 @@ impl Ide {
                         if title.clicked() {
                             open = Some(entry.clone());
                         }
-                        if let Some(connected) = deletable
-                            && button(ui, "×", "Delete session from agent history").clicked()
-                        {
-                            delete = Some((connected.key, entry.id.clone()));
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(14.0);
+                            if button(ui, "×", "Delete conversation from history")
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                delete = Some((
+                                    entry.id.clone(),
+                                    entry.title.clone(),
+                                    provider.map(|thread| thread.key),
+                                ));
+                            }
+                        });
                     });
                     if !entry.resumable {
                         ui.weak("Cached transcript");
                     }
                 }
             });
+        let removal = root.filter(|_| clear || delete.is_some()).map(|workspace| {
+            let (entry, provider) =
+                delete.map_or((None, None), |(id, title, key)| (Some((id, title)), key));
+            Dialog::RemoveHistory {
+                workspace: workspace.clone(),
+                agent: self.agent.clone(),
+                entry,
+                provider,
+            }
+        });
         if let Some((key, cursor)) = list {
             self.send_agent(key, Command::History(cursor));
         }
@@ -848,8 +876,8 @@ impl Ide {
             let result = self.new_conversation(Some(entry));
             self.report(result);
         }
-        if let Some((key, id)) = delete {
-            self.show_dialog(Dialog::DeleteSession(key, id));
+        if let Some(dialog) = removal {
+            self.show_dialog(dialog);
         }
     }
 

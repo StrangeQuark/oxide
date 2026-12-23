@@ -1,3 +1,4 @@
+mod history;
 mod recovery;
 
 use crate::{
@@ -25,6 +26,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use eframe::egui::{self, Context as Gui};
+use history::History;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -38,8 +40,6 @@ use tokio::{runtime::Runtime, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
 const MAX_THREADS: usize = 12;
-const MAX_HISTORY: usize = 90;
-const STATE_LIMIT: usize = 5 * 1024 * 1024;
 const ATTACH_LIMIT: usize = 64 * 1024;
 
 type Watch = (notify::RecommendedWatcher, Arc<AtomicBool>);
@@ -128,7 +128,12 @@ pub enum Dialog {
         method: AuthTerminal,
     },
     Link(String),
-    DeleteSession(u64, String),
+    RemoveHistory {
+        workspace: PathBuf,
+        agent: String,
+        entry: Option<(String, String)>,
+        provider: Option<u64>,
+    },
     CodexInfo {
         title: &'static str,
         text: String,
@@ -241,7 +246,7 @@ pub struct Ide {
     pub conversations: Vec<Conversation>,
     pub thread: Option<u64>,
     pub new_draft: Draft,
-    pub history: VecDeque<HistoryItem>,
+    pub(crate) history: History,
     pub questions: VecDeque<Pending>,
     pub history_open: bool,
     pub dialog: Option<Dialog>,
@@ -298,12 +303,7 @@ impl Ide {
         let prefs: Preferences =
             config::load_json(&locations.state.join("preferences.json"), 512 * 1024)
                 .unwrap_or_default();
-        let mut history: VecDeque<HistoryItem> =
-            config::load_json(&locations.state.join("conversations.json"), STATE_LIMIT)
-                .unwrap_or_default();
-        history
-            .iter_mut()
-            .for_each(HistoryItem::repair_legacy_title);
+        let history = History::load(&locations.state).unwrap_or_default();
         let ctx = cc.egui_ctx.clone();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -631,10 +631,24 @@ impl Ide {
     fn persisted(&mut self) -> Result<()> {
         self.record_files();
         config::save_json(&self.locations.state.join("preferences.json"), &self.prefs)?;
-        config::save_json(
-            &self.locations.state.join("conversations.json"),
-            &self.history,
-        )?;
+        self.history.save(&self.locations.state)?;
+        Ok(())
+    }
+
+    pub fn remove_history(
+        &mut self,
+        workspace: &Path,
+        agent: &str,
+        id: Option<&str>,
+    ) -> Result<()> {
+        self.history
+            .remove(&self.locations.state, workspace, agent, id)?;
+        self.status = if id.is_some() {
+            "Conversation removed from history"
+        } else {
+            "Conversation history cleared"
+        }
+        .into();
         Ok(())
     }
 
@@ -2065,35 +2079,26 @@ impl Ide {
             return;
         };
         let thread = &self.conversations[index];
-        let previous = self.history.iter().find(|entry| {
+        if thread.session.as_ref().is_some_and(|id| {
+            self.history
+                .was_removed(&workspace.root, &thread.profile, id)
+        }) {
+            return;
+        }
+        let previous = self.history.entries.iter().find(|entry| {
             Some(&entry.id) == thread.session.as_ref()
                 && entry.workspace == workspace.root
                 && entry.agent == thread.profile
         });
         if let Some(cache) = thread.metadata(workspace.root.clone(), previous) {
-            self.history.retain(|entry| {
+            self.history.entries.retain(|entry| {
                 entry.workspace != cache.workspace
                     || entry.agent != cache.agent
                     || entry.id != cache.id
             });
-            self.history.push_front(cache);
-            self.trim_history();
+            self.history.entries.push_front(cache);
+            self.history.trim();
             self.schedule_save();
-        }
-    }
-
-    fn trim_history(&mut self) {
-        self.history.truncate(MAX_HISTORY);
-        let mut size = 0;
-        for entry in &mut self.history {
-            size += entry
-                .messages
-                .iter()
-                .map(|message| message.text.len())
-                .sum::<usize>();
-            if size > 1024 * 1024 {
-                entry.messages.clear();
-            }
         }
     }
 
@@ -2229,8 +2234,8 @@ impl Ide {
             }
             Event::AgentFork(entry) => {
                 self.conversations[index].busy = false;
-                self.history.push_front(entry.clone());
-                self.trim_history();
+                self.history.entries.push_front(entry.clone());
+                self.history.trim();
                 self.schedule_save();
                 if self.thread == Some(key) {
                     let result = self.new_conversation(Some(entry));
@@ -2254,27 +2259,31 @@ impl Ide {
             }
             Event::History { items, next } => {
                 for item in items {
-                    if !self.history.iter().any(|entry| {
-                        entry.agent == item.agent
-                            && entry.id == item.id
-                            && entry.workspace == item.workspace
-                    }) {
-                        self.history.push_front(item);
+                    if !self
+                        .history
+                        .was_removed(&item.workspace, &item.agent, &item.id)
+                        && !self.history.entries.iter().any(|entry| {
+                            entry.agent == item.agent
+                                && entry.id == item.id
+                                && entry.workspace == item.workspace
+                        })
+                    {
+                        self.history.entries.push_front(item);
                     }
                 }
-                self.trim_history();
+                self.history.trim();
                 self.schedule_save();
                 self.conversations[index].history_cursor = next;
             }
             Event::Deleted(id) => {
                 if let Some(workspace) = &self.workspace {
-                    let profile = &self.conversations[index].profile;
-                    self.history.retain(|entry| {
-                        entry.workspace != workspace.root
-                            || entry.agent != *profile
-                            || entry.id != id
-                    });
-                    self.schedule_save();
+                    let result = self.history.remove(
+                        &self.locations.state,
+                        &workspace.root,
+                        &self.conversations[index].profile,
+                        Some(&id),
+                    );
+                    self.report(result);
                 }
             }
             event => {
@@ -2640,7 +2649,7 @@ impl Ide {
             .as_ref()
             .is_some_and(|(_, changed)| changed.swap(false, Ordering::AcqRel))
         {
-            self.tree.invalidate();
+            self.tree.schedule_refresh(Instant::now());
             self.files = None;
             self.pending_refresh = true;
             self.bump_git();
@@ -2736,7 +2745,8 @@ impl Ide {
             None
         };
         let recovery = self.recovery_due.filter(|_| !self.recovery_busy);
-        if let Some(deadline) = [self.save_due, recovery, git, auth, metrics]
+        let tree = self.tree.poll_refresh(now);
+        if let Some(deadline) = [self.save_due, recovery, git, auth, metrics, tree]
             .into_iter()
             .flatten()
             .min()

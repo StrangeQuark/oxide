@@ -12,6 +12,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 pub const EDIT_LIMIT: usize = 384 * 1024;
@@ -48,12 +49,14 @@ pub struct TreeRow {
 }
 
 const MAX_TREE_ROWS: usize = 20_000;
+const TREE_REFRESH_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub struct FileTree {
     directories: BTreeMap<PathBuf, Vec<Entry>>,
     open: HashSet<PathBuf>,
     rows: Option<Vec<TreeRow>>,
+    refresh_due: Option<Instant>,
     pub truncated: bool,
 }
 
@@ -61,6 +64,21 @@ impl FileTree {
     pub fn invalidate(&mut self) {
         self.directories.clear();
         self.rows = None;
+        self.refresh_due = None;
+    }
+
+    pub fn schedule_refresh(&mut self, now: Instant) {
+        // Start one batch so continuous filesystem activity cannot delay refreshes indefinitely.
+        self.refresh_due.get_or_insert(now + TREE_REFRESH_DELAY);
+    }
+
+    pub fn poll_refresh(&mut self, now: Instant) -> Option<Instant> {
+        let deadline = self.refresh_due?;
+        if now < deadline {
+            return Some(deadline);
+        }
+        self.invalidate();
+        None
     }
 
     pub fn toggle(&mut self, path: PathBuf) {
@@ -517,6 +535,40 @@ pub fn append_tail(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_batches_external_changes_before_rescanning() {
+        let root = tempfile::tempdir().unwrap();
+        let placeholder = root.path().join(".aws");
+        let persistent = root.path().join(".codex");
+        let mut tree = FileTree::default();
+        assert!(tree.rows(root.path()).is_empty());
+
+        let start = Instant::now();
+        let deadline = start + TREE_REFRESH_DELAY;
+        std::fs::create_dir(&placeholder).unwrap();
+        tree.schedule_refresh(start);
+        assert_eq!(tree.poll_refresh(start), Some(deadline));
+        assert!(tree.rows(root.path()).is_empty());
+
+        std::fs::remove_dir(&placeholder).unwrap();
+        std::fs::create_dir(&persistent).unwrap();
+        let before_deadline = deadline - Duration::from_millis(1);
+        tree.schedule_refresh(before_deadline);
+        assert_eq!(tree.poll_refresh(before_deadline), Some(deadline));
+        assert!(tree.rows(root.path()).is_empty());
+
+        assert_eq!(tree.poll_refresh(deadline), None);
+        let rows = tree.rows(root.path());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, persistent);
+
+        std::fs::remove_dir(&persistent).unwrap();
+        tree.schedule_refresh(deadline);
+        tree.invalidate();
+        assert_eq!(tree.poll_refresh(deadline), None);
+        assert!(tree.rows(root.path()).is_empty());
+    }
 
     #[test]
     fn safe_write_and_reverse_preserve_user_edits() {
