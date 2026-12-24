@@ -254,7 +254,7 @@ impl LargeDocument {
         let Some(byte) = text[start..]
             .find(query)
             .map(|offset| start + offset)
-            .or_else(|| text[..start].find(query))
+            .or_else(|| text.find(query))
         else {
             return false;
         };
@@ -502,6 +502,17 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_wraps_to_a_match_that_contains_the_caret() {
+        let mut buffer = LargeDocument::new("prefix héllo suffix");
+        buffer.anchor = 9;
+        buffer.caret = 9;
+        assert!(buffer.find_next("héllo"));
+        assert_eq!(buffer.selection(), 7..12);
+        assert!(buffer.find_next("héllo"));
+        assert_eq!(buffer.selection(), 7..12);
+    }
 
     #[test]
     fn highlights_multiline_context_and_shifts_spans_after_unicode_edit() {
