@@ -54,10 +54,17 @@ impl RgData {
 }
 
 #[derive(Deserialize)]
-struct RgMatch {
-    path: RgData,
-    lines: RgData,
-    line_number: usize,
+struct RgEvent<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    data: RgRecord,
+}
+
+#[derive(Deserialize)]
+struct RgRecord {
+    path: Option<RgData>,
+    lines: Option<RgData>,
+    line_number: Option<usize>,
 }
 
 pub async fn query(
@@ -92,32 +99,33 @@ pub async fn query(
     let stdout = child.stdout.take().context("Missing ripgrep stdout")?;
     let stderr = child.stderr.take().context("Missing ripgrep stderr")?;
     let collect = async {
-        let mut lines = BufReader::new(stdout).lines();
+        let mut output = BufReader::new(stdout);
+        let mut line = String::new();
         let mut results = Vec::new();
-        while let Some(line) = lines.next_line().await? {
-            let event: serde_json::Value = serde_json::from_str(&line)?;
-            if event["type"] == "match" {
-                let hit: RgMatch = serde_json::from_value(event["data"].clone())?;
-                if let Some(path) = hit.path.path() {
-                    let path = path.strip_prefix(".").unwrap_or(&path);
-                    let text = hit
+        while output.read_line(&mut line).await? != 0 {
+            // Deserialize only the fields the UI uses. A long line can have
+            // thousands of submatches, which serde skips without allocating.
+            let event: RgEvent<'_> = serde_json::from_str(&line)?;
+            if event.kind == "match"
+                && let (Some(path), Some(number)) = (
+                    event.data.path.and_then(RgData::path),
+                    event.data.line_number,
+                )
+            {
+                results.push(Hit {
+                    path: root.join(path.strip_prefix(".").unwrap_or(&path)),
+                    line: number,
+                    text: event
+                        .data
                         .lines
-                        .text
-                        .unwrap_or_default()
-                        .trim()
-                        .chars()
-                        .take(360)
-                        .collect();
-                    results.push(Hit {
-                        path: root.join(path),
-                        line: hit.line_number,
-                        text,
-                    });
-                }
-                if results.len() == MAX_HITS {
-                    break;
-                }
+                        .and_then(|line| line.text)
+                        .map_or_else(String::new, |text| text.trim().chars().take(360).collect()),
+                });
             }
+            if results.len() == MAX_HITS {
+                break;
+            }
+            line.clear();
         }
         Ok::<_, anyhow::Error>(results)
     };
@@ -151,5 +159,43 @@ pub async fn query(
             }
             Ok(matches)
         } => result,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    #[tokio::test]
+    async fn search_reads_one_hit_per_line_and_preserves_raw_filenames() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root
+            .path()
+            .join(OsStr::from_bytes(b"colon:\nname-\xff.txt"));
+        std::fs::write(
+            &path,
+            format!("unmatched\n{}:\nneedle: tail\n", "needle".repeat(18_000)),
+        )?;
+        let hits = query(root.path(), "needle", false, CancellationToken::new()).await?;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, path);
+        assert_eq!((hits[0].line, hits[0].text.len()), (2, 360));
+        assert_eq!(hits[1].line, 3);
+        assert_eq!(hits[1].text, "needle: tail");
+        std::fs::write(
+            root.path().join("binary"),
+            format!(
+                "needle before NUL\n{}\n\0needle after NUL\n",
+                "a".repeat(100_000)
+            ),
+        )?;
+        let hits = query(root.path(), "needle", false, CancellationToken::new()).await?;
+        assert_eq!(hits.iter().filter(|hit| hit.path == path).count(), 2);
+        assert!(!hits.iter().any(|hit| hit.text.contains("after NUL")));
+        let hits = query(root.path(), "^needle: ", true, CancellationToken::new()).await?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, 3);
+        Ok(())
     }
 }

@@ -9,14 +9,14 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Serialize)]
 pub enum Role {
     User,
     Agent,
     Thought,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessagePhase {
     #[default]
@@ -136,6 +136,7 @@ pub struct Question {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HistoryItem {
     pub agent: String,
+    #[serde(with = "crate::config::stored_path")]
     pub workspace: PathBuf,
     pub id: String,
     pub title: String,

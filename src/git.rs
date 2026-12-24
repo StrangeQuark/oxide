@@ -2,7 +2,7 @@ use crate::{
     process,
     workspace::{TEXT_LIMIT, Workspace},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use similar::{ChangeTag, DiffOp, DiffTag, TextDiff};
 use std::{
     ffi::{OsStr, OsString},
@@ -308,8 +308,12 @@ fn command(root: &Path) -> Command {
 }
 
 async fn run(root: &Path, args: &[OsString], limit: usize, timeout: u64) -> Result<Vec<u8>> {
+    capture(command(root).args(args), limit, timeout).await
+}
+
+async fn capture(command: &mut Command, limit: usize, timeout: u64) -> Result<Vec<u8>> {
     let output = process::capture(
-        command(root).args(args),
+        command,
         limit,
         Duration::from_secs(timeout),
         CancellationToken::new(),
@@ -448,7 +452,7 @@ pub async fn status(root: &Path) -> Result<Status> {
             "--branch",
             "--untracked-files=all",
             "--no-renames",
-            "--ignore-submodules=all",
+            "--ignore-submodules=dirty",
             "--",
             ".",
         ]
@@ -457,8 +461,7 @@ pub async fn status(root: &Path) -> Result<Status> {
         15,
     )
     .await?;
-    let git_root =
-        PathBuf::from(String::from_utf8_lossy(&probe.stdout).trim_end_matches(['\r', '\n']));
+    let git_root = output_path(&probe.stdout);
     let mut status = parse_status(&git_root, &output);
     status
         .changes
@@ -477,6 +480,10 @@ pub async fn status(root: &Path) -> Result<Status> {
     .map(str::to_owned)
     .collect();
     Ok(status)
+}
+
+fn output_path(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(path_bytes(bytes.strip_suffix(b"\n").unwrap_or(bytes)))
 }
 
 fn parse_status(root: &Path, output: &[u8]) -> Status {
@@ -543,7 +550,7 @@ impl Operation {
                 let cmd = if head.success {
                     vec!["restore", "--staged", "--"]
                 } else {
-                    vec!["rm", "--cached", "--"]
+                    vec!["rm", "--cached", "--force", "--"]
                 };
                 (
                     "Unstaged",
@@ -553,10 +560,11 @@ impl Operation {
                         .collect(),
                 )
             }
-            Self::Commit(message) => (
-                "Committed",
-                vec!["commit".into(), "-m".into(), message.into()],
-            ),
+            Self::Commit(message) => {
+                return commit_staged(root, &message)
+                    .await
+                    .map(|output| git_message("Committed", &output));
+            }
             Self::Switch(branch) => (
                 "Switched branch",
                 vec!["switch".into(), "--".into(), branch.into()],
@@ -565,12 +573,91 @@ impl Operation {
             Self::Push => ("Pushed", vec!["push".into()]),
         };
         let output = run(root, &args, 256 * 1024, 120).await?;
-        let message = String::from_utf8_lossy(&output);
-        Ok(if message.trim().is_empty() {
-            label.into()
-        } else {
-            format!("{label}\n{}", message.trim())
-        })
+        Ok(git_message(label, &output))
+    }
+}
+
+fn git_message(label: &str, output: &[u8]) -> String {
+    let message = String::from_utf8_lossy(output);
+    if message.trim().is_empty() {
+        label.into()
+    } else {
+        format!("{label}\n{}", message.trim())
+    }
+}
+
+async fn commit_staged(root: &Path, message: &str) -> Result<Vec<u8>> {
+    let repository = output_path(
+        &run(
+            root,
+            &["rev-parse", "--show-toplevel"].map(Into::into),
+            8192,
+            5,
+        )
+        .await?,
+    );
+    let mut commit = command(root);
+    commit.args(["commit", "-m", message]);
+    if repository == root {
+        return capture(&mut commit, 256 * 1024, 120).await;
+    }
+    let index = output_path(
+        &run(
+            root,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"].map(Into::into),
+            8192,
+            5,
+        )
+        .await?,
+    );
+    // Lock the real index while Git checks and commits the same snapshot.
+    // Standard Git writers respect this lock, including other Oxide windows.
+    let mut lock_path = index.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock_path = PathBuf::from(lock_path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .context("Could not lock the Git index")?;
+    let _lock = IndexLock(lock_path);
+    let snapshot =
+        tempfile::NamedTempFile::new_in(index.parent().context("Missing Git index directory")?)?
+            .into_temp_path();
+    std::fs::copy(&index, &snapshot).context("Could not read the staged Git index")?;
+    let staged = capture(
+        command(&repository).env("GIT_INDEX_FILE", &snapshot).args([
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            "--no-renames",
+            "-z",
+        ]),
+        2 * 1024 * 1024,
+        15,
+    )
+    .await?;
+    ensure!(
+        staged
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .all(|path| { repository.join(path_bytes(path)).starts_with(root) }),
+        "Changes are staged outside this workspace. Unstage those files or open the repository root to commit them."
+    );
+    let output = capture(commit.env("GIT_INDEX_FILE", &snapshot), 256 * 1024, 120).await?;
+    snapshot
+        .persist(&index)
+        .context("Commit succeeded, but Oxide could not refresh the Git index")?;
+    Ok(output)
+}
+
+struct IndexLock(PathBuf);
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -657,6 +744,76 @@ fn patch_line(line: &str) -> (ChangeTag, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn nested_commit_rejects_hidden_staged_changes_and_commits_only_the_index() -> Result<()>
+    {
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested)?;
+        run(root, &["init"].map(Into::into), 32768, 5).await?;
+        for args in [
+            ["config", "user.email", "fixture@example.invalid"],
+            ["config", "user.name", "Oxide Fixture"],
+        ] {
+            run(root, &args.map(Into::into), 32768, 5).await?;
+        }
+        let inside = nested.join("inside.txt");
+        let outside = root.join("outside.txt");
+        std::fs::write(&inside, "staged\n")?;
+        std::fs::write(&outside, "outside\n")?;
+        Operation::Stage(inside.clone()).execute(&nested).await?;
+        Operation::Stage(outside.clone()).execute(root).await?;
+        std::fs::write(&inside, "unstaged\n")?;
+        std::fs::write(&outside, "edited after staging\n")?;
+        assert_eq!(status(&nested).await?.changes.len(), 1);
+        let error = Operation::Commit("Rejected".into())
+            .execute(&nested)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("outside this workspace"));
+        assert!(!root.join(".git/index.lock").exists());
+        assert_eq!(
+            status(root)
+                .await?
+                .changes
+                .iter()
+                .filter(|change| change.staged())
+                .count(),
+            2
+        );
+
+        // Unstage both safely on an unborn branch, even with a newer worktree.
+        Operation::Unstage(outside.clone()).execute(root).await?;
+        Operation::Unstage(inside.clone()).execute(&nested).await?;
+        assert_eq!(std::fs::read_to_string(&outside)?, "edited after staging\n");
+        assert_eq!(std::fs::read_to_string(&inside)?, "unstaged\n");
+        std::fs::write(&inside, "staged\n")?;
+        Operation::Stage(inside.clone()).execute(&nested).await?;
+        std::fs::write(&inside, "unstaged\n")?;
+        Operation::Commit("Workspace only".into())
+            .execute(&nested)
+            .await?;
+        let committed = run(
+            root,
+            &["ls-tree", "-r", "--name-only", "HEAD"].map(Into::into),
+            32768,
+            5,
+        )
+        .await?;
+        assert_eq!(committed, b"nested/inside.txt\n");
+        let contents = run(
+            root,
+            &["show", "HEAD:nested/inside.txt"].map(Into::into),
+            32768,
+            5,
+        )
+        .await?;
+        assert_eq!(contents, b"staged\n");
+        assert_eq!(std::fs::read_to_string(&inside)?, "unstaged\n");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn workspace_review_includes_untracked_files_without_staging_them() -> Result<()> {

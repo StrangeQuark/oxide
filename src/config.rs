@@ -10,6 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) mod stored_path;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSpec {
@@ -266,15 +268,20 @@ pub struct Preferences {
     pub explorer_width: f32,
     pub assistant_width: f32,
     pub terminal_height: f32,
+    #[serde(with = "stored_path::list")]
     pub recent: Vec<PathBuf>,
+    #[serde(with = "stored_path::list")]
     pub trusted: Vec<PathBuf>,
+    #[serde(with = "stored_path::map")]
     pub workspaces: BTreeMap<PathBuf, WorkspaceState>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceState {
+    #[serde(with = "stored_path::list")]
     pub files: Vec<PathBuf>,
+    #[serde(with = "stored_path::optional")]
     pub active: Option<PathBuf>,
 }
 
@@ -293,6 +300,71 @@ impl Default for Preferences {
             workspaces: BTreeMap::new(),
         }
     }
+}
+
+impl Preferences {
+    pub(crate) fn path(state: &Path) -> PathBuf {
+        state.join("preferences.json")
+    }
+
+    pub(crate) fn load(state: &Path) -> Result<Self> {
+        load_json(&Self::path(state), 512 * 1024)
+    }
+
+    pub(crate) fn save(
+        &self,
+        state: &Path,
+        changed_workspaces: &[PathBuf],
+        opened: &[PathBuf],
+    ) -> Result<Self> {
+        let _lock = lock_state(state, "preferences.lock")?;
+        let mut saved = Self::load(state)?;
+        saved.dark = self.dark;
+        saved.explorer = self.explorer;
+        saved.assistant = self.assistant;
+        saved.terminal = self.terminal;
+        saved.explorer_width = self.explorer_width;
+        saved.assistant_width = self.assistant_width;
+        saved.terminal_height = self.terminal_height;
+        for root in changed_workspaces {
+            if let Some(tabs) = self.workspaces.get(root) {
+                saved.workspaces.insert(root.clone(), tabs.clone());
+            }
+        }
+        for root in opened {
+            saved.recent.retain(|path| path != root);
+            saved.recent.insert(0, root.clone());
+        }
+        saved.recent.truncate(15);
+        saved
+            .workspaces
+            .retain(|root, _| saved.recent.contains(root));
+        save_json(&Self::path(state), &saved)?;
+        Ok(saved)
+    }
+
+    pub(crate) fn set_trust(state: &Path, root: &Path, trusted: bool) -> Result<Vec<PathBuf>> {
+        let _lock = lock_state(state, "preferences.lock")?;
+        let mut saved = Self::load(state)?;
+        saved.trusted.retain(|path| path != root);
+        if trusted {
+            saved.trusted.push(root.to_owned());
+        }
+        save_json(&Self::path(state), &saved)?;
+        Ok(saved.trusted)
+    }
+}
+
+pub(crate) fn lock_state(state: &Path, name: &str) -> Result<fs::File> {
+    fs::create_dir_all(state)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join(name))?;
+    file.lock()?;
+    Ok(file)
 }
 
 pub fn read_limited(path: &Path, max: usize) -> Result<String> {
@@ -326,11 +398,40 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path, max: usize) -> Resu
 }
 
 pub fn save_json(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<()> {
+    save_state(path, |file| Ok(serde_json::to_writer(file, value)?))
+}
+
+pub(crate) fn save_state(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<()> {
     let parent = path.parent().context("Missing state directory")?;
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut temp, value)?;
+    write(temp.as_file_mut())?;
     temp.flush()?;
     temp.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preference_saves_do_not_change_trust_from_another_window() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let workspace = state.path().join("workspace");
+        let other = state.path().join("other");
+        Preferences::set_trust(state.path(), &workspace, true)?;
+        let mut stale = Preferences::load(state.path())?;
+        Preferences::set_trust(state.path(), &workspace, false)?;
+        Preferences::set_trust(state.path(), &other, true)?;
+        stale.dark = false;
+        stale.save(state.path(), &[], &[])?;
+        let saved = Preferences::load(state.path())?;
+        assert!(!saved.dark);
+        assert_eq!(saved.trusted, [other]);
+        Ok(())
+    }
 }

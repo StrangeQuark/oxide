@@ -40,7 +40,7 @@ impl Ide {
                 Dialog::Switch(path) => {
                     ui.heading("Switch workspace?");
                     ui.label(path.display().to_string());
-                    ui.weak("Oxide will keep unsaved edits for recovery. Active agent connections will close.");
+                    ui.weak("Oxide will keep unsaved edits for recovery and save visible conversation messages. Active agent connections will close.");
                     if ui.button("Switch workspace").clicked() {
                         let result = self.open_workspace(path.clone());
                         keep = result.is_err();
@@ -56,20 +56,14 @@ impl Ide {
                         if self.trusted() {
                             if ui.add_enabled(!self.conversations.iter().any(|thread| thread.busy),
                                 Button::new("Revoke trust and disconnect agents")).clicked() {
-                                self.prefs.trusted.retain(|path| path != &root);
-                                self.manager.close_all();
-                                self.schedule_save();
-                                keep = false;
-                            }
-                        } else if primary(ui, "Trust this workspace").clicked() {
-                            self.prefs.trusted.push(root);
-                            self.schedule_save();
-                            self.status = "Workspace trusted".into();
-                            if let Some(key) = self.thread {
-                                let result = self.connect(key);
+                                let result = self.set_workspace_trust(false);
+                                keep = result.is_err();
                                 self.report(result);
                             }
-                            keep = false;
+                        } else if primary(ui, "Trust this workspace").clicked() {
+                            let result = self.set_workspace_trust(true);
+                            keep = result.is_err();
+                            self.report(result);
                         }
                     }
                 }

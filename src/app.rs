@@ -1,3 +1,4 @@
+mod easter_egg;
 mod history;
 mod recovery;
 
@@ -26,9 +27,10 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use eframe::egui::{self, Context as Gui};
-use history::History;
+use history::{History, TitleUpdate};
+use notify::Watcher;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -270,6 +272,7 @@ pub struct Ide {
     pub codex_draft_settings: Option<CodexDraftSettings>,
     connect_after_folder: Option<String>,
     ctx: Gui,
+    easter_egg: easter_egg::EasterEgg,
     pub runtime: Runtime,
     jobs: mpsc::Sender<(u64, Task)>,
     results: mpsc::Receiver<(u64, Task)>,
@@ -285,6 +288,9 @@ pub struct Ide {
     git_refresh_running: bool,
     git_revision: u64,
     save_due: Option<Instant>,
+    changed_workspaces: Vec<PathBuf>,
+    opened_workspaces: Vec<PathBuf>,
+    preferences_watch: Option<Watch>,
     pub(crate) recovery: Option<Journal>,
     recovery_due: Option<Instant>,
     recovery_busy: bool,
@@ -301,11 +307,10 @@ impl Ide {
             Ok(config) => (config, None),
             Err(error) => (Config::load(Path::new(""))?, Some(error.to_string())),
         };
-        let prefs: Preferences =
-            config::load_json(&locations.state.join("preferences.json"), 512 * 1024)
-                .unwrap_or_default();
+        let prefs = Preferences::load(&locations.state).unwrap_or_default();
         let history = History::load(&locations.state).unwrap_or_default();
         let ctx = cc.egui_ctx.clone();
+        let preferences_watch = watch_preferences(&locations.state, ctx.clone()).ok();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(4)
@@ -365,6 +370,7 @@ impl Ide {
             codex_draft_settings: None,
             connect_after_folder: None,
             ctx,
+            easter_egg: easter_egg::EasterEgg::default(),
             runtime,
             jobs,
             results,
@@ -381,6 +387,9 @@ impl Ide {
             git_revision: 0,
             editor_changes: None,
             save_due: None,
+            changed_workspaces: Vec::new(),
+            opened_workspaces: Vec::new(),
+            preferences_watch,
             recovery: None,
             recovery_due: None,
             recovery_busy: false,
@@ -485,6 +494,10 @@ impl Ide {
     }
 
     pub fn request_workspace(&mut self, path: PathBuf) {
+        if self.git_running {
+            self.fail("Wait for the Git operation to finish before switching workspaces");
+            return;
+        }
         if self.has_pending_work() {
             self.show_dialog(Dialog::Switch(path));
         } else {
@@ -507,6 +520,52 @@ impl Ide {
             .is_some_and(|workspace| self.prefs.trusted.contains(&workspace.root))
     }
 
+    fn apply_trust(&mut self, trusted: Vec<PathBuf>) {
+        let previously_trusted = self.trusted();
+        self.prefs.trusted = trusted;
+        if previously_trusted && !self.trusted() {
+            self.cache_open_conversations();
+            self.manager.close_all();
+            for thread in &mut self.conversations {
+                thread.apply(Event::Disconnected(None));
+            }
+            self.auth_reconnect.clear();
+            self.questions.clear();
+            self.tabs.retain(|tab| tab.auth.is_none());
+            self.term = self.term.min(self.tabs.len().saturating_sub(1));
+            self.codex_account = CodexAccount::Unchecked;
+            self.codex_draft_settings = None;
+            self.status = "Workspace trust revoked".into();
+        }
+    }
+
+    fn reload_trust(&mut self) -> Result<()> {
+        let result = Preferences::load(&self.locations.state);
+        match result {
+            Ok(saved) => {
+                self.apply_trust(saved.trusted);
+                Ok(())
+            }
+            Err(error) => {
+                self.apply_trust(Vec::new());
+                Err(error.context("Could not read workspace trust"))
+            }
+        }
+    }
+
+    pub(crate) fn set_workspace_trust(&mut self, trusted: bool) -> Result<()> {
+        let saved =
+            Preferences::set_trust(&self.locations.state, &self.workspace()?.root, trusted)?;
+        self.apply_trust(saved);
+        if trusted {
+            self.status = "Workspace trusted".into();
+            if let Some(key) = self.thread {
+                self.connect(key)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn open_workspace(&mut self, root: PathBuf) -> Result<()> {
         let workspace = Workspace::open(&root)?;
         if self
@@ -516,7 +575,15 @@ impl Ide {
         {
             return Ok(());
         }
+        anyhow::ensure!(
+            !self.git_running,
+            "Wait for the Git operation to finish before switching workspaces"
+        );
         self.flush_recovery()?;
+        if self.workspace.is_some() {
+            self.cache_open_conversations();
+            self.history.save(&self.locations.state)?;
+        }
         let recovery = Journal::open(&self.locations.state, &workspace);
         self.record_files();
         self.manager.close_all();
@@ -543,7 +610,6 @@ impl Ide {
         self.selected_diff = None;
         self.git = git::Status::default();
         self.editor_changes = None;
-        self.git_running = false;
         self.git_refresh_running = false;
         self.refresh_running = false;
         self.pending_refresh = false;
@@ -568,6 +634,9 @@ impl Ide {
         self.prefs.recent.retain(|path| path != &workspace.root);
         self.prefs.recent.insert(0, workspace.root.clone());
         self.prefs.recent.truncate(15);
+        self.opened_workspaces
+            .retain(|path| path != &workspace.root);
+        self.opened_workspaces.push(workspace.root.clone());
         if let Some(saved) = self.prefs.workspaces.get(&workspace.root) {
             let (paths, active) = (saved.files.clone(), saved.active.clone());
             for path in paths.into_iter().take(MAX_TABS) {
@@ -606,20 +675,19 @@ impl Ide {
 
     fn record_files(&mut self) {
         if let Some(workspace) = &self.workspace {
-            self.prefs.workspaces.insert(
-                workspace.root.clone(),
-                WorkspaceState {
-                    files: self.docs.iter().map(|doc| doc.path.clone()).collect(),
-                    active: self
-                        .selected
-                        .and_then(|index| self.docs.get(index))
-                        .map(|doc| doc.path.clone()),
-                },
-            );
-            let recent: HashSet<_> = self.prefs.recent.iter().collect();
-            self.prefs
-                .workspaces
-                .retain(|root, _| recent.contains(root));
+            let tabs = WorkspaceState {
+                files: self.docs.iter().map(|doc| doc.path.clone()).collect(),
+                active: self
+                    .selected
+                    .and_then(|index| self.docs.get(index))
+                    .map(|doc| doc.path.clone()),
+            };
+            if self.prefs.workspaces.get(&workspace.root) != Some(&tabs) {
+                self.prefs.workspaces.insert(workspace.root.clone(), tabs);
+                if !self.changed_workspaces.contains(&workspace.root) {
+                    self.changed_workspaces.push(workspace.root.clone());
+                }
+            }
         }
     }
 
@@ -633,9 +701,21 @@ impl Ide {
 
     fn persisted(&mut self) -> Result<()> {
         self.record_files();
-        config::save_json(&self.locations.state.join("preferences.json"), &self.prefs)?;
-        self.history.save(&self.locations.state)?;
-        Ok(())
+        let preferences = self
+            .prefs
+            .save(
+                &self.locations.state,
+                &self.changed_workspaces,
+                &self.opened_workspaces,
+            )
+            .map(|mut saved| {
+                self.apply_trust(std::mem::take(&mut saved.trusted));
+                saved.trusted = std::mem::take(&mut self.prefs.trusted);
+                self.prefs = saved;
+                self.changed_workspaces.clear();
+                self.opened_workspaces.clear();
+            });
+        preferences.and(self.history.save(&self.locations.state))
     }
 
     pub fn remove_history(
@@ -971,6 +1051,10 @@ impl Ide {
         if self.git_running {
             return;
         }
+        if let Err(error) = self.reload_trust() {
+            self.fail(error);
+            return;
+        }
         if !self.trusted() {
             self.fail("Trust this workspace before running Git operations that can invoke hooks or filters");
             return;
@@ -1138,6 +1222,7 @@ impl Ide {
     }
 
     fn start_codex_account(&mut self, mode: CodexMode) -> Result<u64> {
+        self.reload_trust()?;
         let workspace = if self.trusted() {
             self.workspace()?.clone()
         } else {
@@ -1285,6 +1370,7 @@ impl Ide {
     }
 
     pub fn connect(&mut self, key: u64) -> Result<()> {
+        self.reload_trust()?;
         if !self.trusted() {
             self.show_dialog(Dialog::Trust);
             return Ok(());
@@ -1559,7 +1645,7 @@ impl Ide {
             self.fail("Stop the active turn before closing this conversation");
             return;
         }
-        self.cache_thread(index);
+        self.cache_thread(index, TitleUpdate::Fallback, false);
         self.manager.close(key);
         self.conversations.remove(index);
         self.questions.retain(|question| question.key != key);
@@ -1736,6 +1822,11 @@ impl Ide {
     }
 
     pub fn submit(&mut self, key: u64) -> Result<()> {
+        self.reload_trust()?;
+        anyhow::ensure!(
+            self.trusted(),
+            "Trust this workspace before sending a prompt"
+        );
         let index = self.thread_index(key).context("Choose a conversation")?;
         if self.handle_editor_command(Some(key))? {
             return Ok(());
@@ -1998,7 +2089,7 @@ impl Ide {
         }
         self.conversations[index].title = crate::agents::session::conversation_title(name);
         self.conversations[index].local_title = true;
-        self.cache_thread(index);
+        self.cache_thread(index, TitleUpdate::Explicit, false);
         Ok(())
     }
 
@@ -2087,11 +2178,20 @@ impl Ide {
         })
     }
 
-    fn cache_thread(&mut self, index: usize) {
+    fn cache_open_conversations(&mut self) {
+        for index in 0..self.conversations.len() {
+            self.cache_thread(index, TitleUpdate::Fallback, false);
+        }
+    }
+
+    fn cache_thread(&mut self, index: usize, title: TitleUpdate, refresh: bool) {
         let Some(workspace) = &self.workspace else {
             return;
         };
-        let thread = &self.conversations[index];
+        let thread = &mut self.conversations[index];
+        if !refresh && !thread.cache_messages && title == TitleUpdate::Fallback {
+            return;
+        }
         if thread.session.as_ref().is_some_and(|id| {
             self.history
                 .was_removed(&workspace.root, &thread.profile, id)
@@ -2103,13 +2203,14 @@ impl Ide {
                 && entry.workspace == workspace.root
                 && entry.agent == thread.profile
         });
-        if let Some(cache) = thread.metadata(workspace.root.clone(), previous) {
-            self.history.entries.retain(|entry| {
-                entry.workspace != cache.workspace
-                    || entry.agent != cache.agent
-                    || entry.id != cache.id
+        if let Some(cache) =
+            thread.metadata(workspace.root.clone(), previous, thread.cache_messages)
+        {
+            let origin = std::mem::take(&mut thread.cache_messages).then(|| {
+                let stamp = HistoryItem::transcript_stamp(Some(&cache));
+                std::mem::replace(&mut thread.cache_origin, stamp)
             });
-            self.history.entries.push_front(cache);
+            self.history.record(cache, title, origin, true);
             self.history.trim();
             self.schedule_save();
         }
@@ -2185,7 +2286,7 @@ impl Ide {
             }
             return;
         }
-        let Some(index) = self.thread_index(key) else {
+        let Some(index) = self.thread_index(key).filter(|_| self.trusted()) else {
             return;
         };
         if self.conversations[index].native_codex {
@@ -2249,7 +2350,12 @@ impl Ide {
             }
             Event::AgentFork(entry) => {
                 self.conversations[index].busy = false;
-                self.history.entries.push_front(entry.clone());
+                self.history.record(
+                    entry.clone(),
+                    TitleUpdate::Provider,
+                    Some(HistoryItem::transcript_stamp(None)),
+                    true,
+                );
                 self.history.trim();
                 self.schedule_save();
                 if self.thread == Some(key) {
@@ -2313,6 +2419,12 @@ impl Ide {
                         | Event::Disconnected(_)
                         | Event::Update(Update::Title(_))
                 );
+                let title = if matches!(&event, Event::Update(Update::Title(title)) if !title.trim().is_empty())
+                {
+                    TitleUpdate::Provider
+                } else {
+                    TitleUpdate::Fallback
+                };
                 if matches!(event, Event::Wrote(_) | Event::PromptFinished(_)) {
                     self.bump_git();
                 }
@@ -2361,7 +2473,7 @@ impl Ide {
                     self.report(result);
                 }
                 if cache {
-                    self.cache_thread(index);
+                    self.cache_thread(index, title, ready);
                 }
             }
         }
@@ -2594,6 +2706,14 @@ impl Ide {
     }
 
     fn refresh(&mut self) {
+        if self
+            .preferences_watch
+            .as_ref()
+            .is_some_and(|(_, changed)| changed.swap(false, Ordering::AcqRel))
+        {
+            let result = self.reload_trust();
+            self.report(result);
+        }
         for _ in 0..48 {
             let Ok((key, event)) = self.manager.rx.try_recv() else {
                 break;
@@ -2808,7 +2928,29 @@ pub fn safe_auth_target(executable: &Path) -> bool {
         && !name.ends_with(".cmd")
 }
 
+fn watch_preferences(state: &Path, ctx: Gui) -> Result<Watch> {
+    std::fs::create_dir_all(state)?;
+    let state = std::fs::canonicalize(state)?;
+    let file = Preferences::path(&state);
+    let changed = Arc::new(AtomicBool::new(false));
+    let changed_in_callback = changed.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if event.is_err()
+            || event.is_ok_and(|event| !event.kind.is_access() && event.paths.contains(&file))
+        {
+            changed_in_callback.store(true, Ordering::Release);
+            ctx.request_repaint();
+        }
+    })?;
+    watcher.watch(&state, notify::RecursiveMode::NonRecursive)?;
+    Ok((watcher, changed))
+}
+
 impl eframe::App for Ide {
+    fn raw_input_hook(&mut self, ctx: &Gui, input: &mut egui::RawInput) {
+        self.easter_egg.input(ctx, input);
+    }
+
     fn logic(&mut self, ctx: &Gui, _frame: &mut eframe::Frame) {
         self.refresh();
         if ctx.input(|input| input.viewport().close_requested()) && !self.close_ok {
@@ -2826,13 +2968,13 @@ impl eframe::App for Ide {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.render(ui);
+        if !self.easter_egg.paint(ui) {
+            self.render(ui);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        for index in 0..self.conversations.len() {
-            self.cache_thread(index);
-        }
+        self.cache_open_conversations();
         let _ = self.persisted();
         self.tabs.clear();
         if let Some(operation) = &self.agent_operation {

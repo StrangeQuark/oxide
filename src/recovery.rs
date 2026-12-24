@@ -18,7 +18,9 @@ const META_LIMIT: usize = 32 * 1024;
 
 #[derive(Deserialize, Serialize)]
 struct Location {
+    #[serde(with = "config::stored_path")]
     workspace: PathBuf,
+    #[serde(with = "config::stored_path")]
     file: PathBuf,
 }
 
@@ -381,6 +383,56 @@ fn common_bytes<'a>(
 mod tests {
     use super::*;
     use crate::editor::Conflict;
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_survive_preferences_and_draft_recovery() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let state = tempfile::tempdir()?;
+        let root = state
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"workspace-\xff"));
+        fs::create_dir(&root)?;
+        let workspace = Workspace::open(&root)?;
+        let relative = Path::new(std::ffi::OsStr::from_bytes(b"draft-\xfe.txt"));
+        let path = workspace.root.join(relative);
+        fs::write(&path, "original")?;
+        let mut doc = Document::load(&workspace, path.clone())?;
+        doc.text = "unsaved".into();
+        doc.revision += 1;
+        let mut journal = Journal::open(state.path(), &workspace)?;
+        Checkpoint::write_all(journal.collect(&[doc], true)?)?;
+        drop(journal);
+
+        let mut prefs = config::Preferences::default();
+        prefs.workspaces.insert(
+            workspace.root.clone(),
+            config::WorkspaceState {
+                files: vec![path.clone()],
+                active: Some(path.clone()),
+            },
+        );
+        config::Preferences::set_trust(state.path(), &workspace.root, true)?;
+        prefs.save(
+            state.path(),
+            std::slice::from_ref(&workspace.root),
+            std::slice::from_ref(&workspace.root),
+        )?;
+        let saved = config::Preferences::load(state.path())?;
+        assert_eq!(saved.recent, std::slice::from_ref(&workspace.root));
+        assert_eq!(saved.trusted, saved.recent);
+        let tabs = &saved.workspaces[&workspace.root];
+        assert_eq!(tabs.active.as_ref(), Some(&path));
+        assert_eq!(tabs.files, [path]);
+
+        let journal = Journal::open(state.path(), &workspace)?;
+        assert_eq!(journal.pending[0].relative(), relative);
+        assert_eq!(
+            journal.pending[0].read()?,
+            ("original".into(), "unsaved".into())
+        );
+        Ok(())
+    }
 
     fn fixture() -> Result<(tempfile::TempDir, Workspace, PathBuf)> {
         let temp = tempfile::tempdir()?;

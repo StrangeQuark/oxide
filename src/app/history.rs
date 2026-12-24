@@ -1,21 +1,50 @@
-use crate::{agents::events::HistoryItem, config};
-use anyhow::Result;
+use crate::{
+    agents::{events::HistoryItem, session::NEW_CONVERSATION},
+    config,
+};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
-    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
+    io::Write,
     path::{Path, PathBuf},
 };
 
 const MAX_HISTORY: usize = 90;
 const STATE_LIMIT: usize = 5 * 1024 * 1024;
+const LEGACY_LIMIT: usize = 8 * 1024 * 1024;
 const FILE_NAME: &str = "conversations.json";
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TitleUpdate {
+    #[default]
+    Fallback,
+    Provider,
+    Explicit,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Edit {
+    title: TitleUpdate,
+    title_from: Option<u64>,
+    messages_from: Option<u64>,
+    touch: bool,
+}
+
+type HistoryKey = (PathBuf, String, String);
+
+#[derive(Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct History {
     pub entries: VecDeque<HistoryItem>,
+    #[serde(with = "config::stored_path::map")]
     removed: BTreeMap<PathBuf, BTreeMap<String, HashSet<String>>>,
+    #[serde(skip)]
+    pending: BTreeMap<HistoryKey, Edit>,
+    #[serde(skip)]
+    compact: bool,
 }
 
 #[derive(Deserialize)]
@@ -25,21 +54,29 @@ enum SavedHistory {
     Legacy(VecDeque<HistoryItem>),
 }
 
-impl Default for SavedHistory {
-    fn default() -> Self {
-        Self::Current(History::default())
-    }
-}
-
 impl History {
     pub fn load(state: &Path) -> Result<Self> {
-        let mut history = match config::load_json(&state.join(FILE_NAME), STATE_LIMIT)? {
+        // Older versions could exceed the writer's advertised limit by escaping
+        // control characters. Accept those files once so they can be compacted.
+        let bytes = match config::read_bytes(&state.join(FILE_NAME), LEGACY_LIMIT) {
+            Ok(bytes) => bytes,
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut history = match serde_json::from_slice(&bytes)? {
             SavedHistory::Current(history) => history,
             SavedHistory::Legacy(entries) => Self {
                 entries,
                 ..Self::default()
             },
         };
+        history.compact = bytes.len() > STATE_LIMIT;
         history
             .entries
             .iter_mut()
@@ -55,38 +92,113 @@ impl History {
     }
 
     pub fn merge_listed(&mut self, item: HistoryItem, named: bool) -> Option<&HistoryItem> {
+        let title = if named {
+            TitleUpdate::Provider
+        } else {
+            TitleUpdate::Fallback
+        };
+        self.record(item, title, None, false)
+    }
+
+    pub(super) fn record(
+        &mut self,
+        item: HistoryItem,
+        title: TitleUpdate,
+        messages_from: Option<u64>,
+        touch: bool,
+    ) -> Option<&HistoryItem> {
         if self.was_removed(&item.workspace, &item.agent, &item.id) {
             return None;
         }
-        if let Some(index) = self.entries.iter().position(|entry| {
-            entry.agent == item.agent && entry.id == item.id && entry.workspace == item.workspace
-        }) {
-            let existing = &mut self.entries[index];
-            if named && !existing.local_title {
-                existing.title = item.title;
+        let index = self.find(&item);
+        let title_from = index.map(|index| title_stamp(&self.entries[index]));
+        if let Some(index) = index
+            && !touch
+            && messages_from.is_none()
+            && !should_rename(&self.entries[index], &item, title)
+        {
+            return self.entries.get(index);
+        }
+        let edit = self.pending.entry(key(&item)).or_default();
+        if edit.title < title || edit.title_from.is_none() {
+            edit.title_from = title_from;
+        }
+        edit.title = edit.title.max(title);
+        edit.messages_from = edit.messages_from.or(messages_from);
+        edit.touch |= touch;
+        Some(self.apply(
+            item,
+            index,
+            Edit {
+                title,
+                title_from,
+                messages_from,
+                touch,
+            },
+        ))
+    }
+
+    fn find(&self, item: &HistoryItem) -> Option<usize> {
+        self.entries.iter().position(|entry| {
+            entry.workspace == item.workspace && entry.agent == item.agent && entry.id == item.id
+        })
+    }
+
+    fn apply(&mut self, mut item: HistoryItem, index: Option<usize>, edit: Edit) -> &HistoryItem {
+        if let Some(index) = index {
+            let saved = &mut self.entries[index];
+            saved.resumable |= item.resumable;
+            if should_rename(saved, &item, edit.title)
+                && (edit.title != TitleUpdate::Provider
+                    || saved.title == NEW_CONVERSATION
+                    || edit.title_from == Some(title_stamp(saved)))
+            {
+                std::mem::swap(&mut saved.title, &mut item.title);
+                saved.local_title = item.local_title;
             }
-            return Some(existing);
+            // A replay or a snapshot based on an older cache must not replace a
+            // transcript another window has already updated.
+            if let Some(base) = edit.messages_from
+                && !item.messages.is_empty()
+                && (saved.messages.is_empty() || base == HistoryItem::transcript_stamp(Some(saved)))
+            {
+                saved.messages = item.messages;
+            }
+            if !edit.touch {
+                return &self.entries[index];
+            }
+            item = self.entries.remove(index).unwrap();
         }
         self.entries.push_front(item);
-        self.entries.front()
+        self.entries.front().unwrap()
     }
 
     pub fn trim(&mut self) {
         self.entries.truncate(MAX_HISTORY);
-        let mut size = 0;
+        let mut remaining = 1024 * 1024;
         for entry in &mut self.entries {
-            size += entry
+            let size = entry
                 .messages
                 .iter()
                 .map(|message| message.text.len())
                 .sum::<usize>();
-            if size > 1024 * 1024 {
+            if size <= remaining {
+                remaining -= size;
+            } else {
                 entry.messages.clear();
             }
         }
+        self.pending.retain(|(workspace, agent, id), _| {
+            self.entries
+                .iter()
+                .any(|item| &item.workspace == workspace && &item.agent == agent && &item.id == id)
+        });
     }
 
     pub fn save(&mut self, state: &Path) -> Result<()> {
+        if self.pending.is_empty() && !self.compact {
+            return Ok(());
+        }
         self.update(state, |_| {})
     }
 
@@ -122,41 +234,96 @@ impl History {
     }
 
     fn update(&mut self, state: &Path, edit: impl FnOnce(&mut Self)) -> Result<()> {
-        fs::create_dir_all(state)?;
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(state.join("conversations.lock"))?;
-        lock.lock()?;
-
-        // Carry deletions forward when another window saves an older copy of history.
+        let _lock = config::lock_state(state, "conversations.lock")?;
         let mut history = Self::load(state)?;
-        let mut seen = HashSet::new();
-        let local = self.entries.iter().cloned();
-        let saved = std::mem::take(&mut history.entries);
-        history.entries = local
-            .chain(saved)
-            .filter(|entry| {
-                !history.was_removed(&entry.workspace, &entry.agent, &entry.id)
-                    && seen.insert((
-                        entry.workspace.clone(),
-                        entry.agent.clone(),
-                        entry.id.clone(),
-                    ))
-            })
-            .collect();
+        for entry in self.entries.iter().rev() {
+            if let Some(&edit) = self.pending.get(&key(entry))
+                && !history.was_removed(&entry.workspace, &entry.agent, &entry.id)
+            {
+                let index = history.find(entry);
+                history.apply(entry.clone(), index, edit);
+            }
+        }
         edit(&mut history);
         history.trim();
-        let path = state.join(FILE_NAME);
-        if history.removed.is_empty() {
-            config::save_json(&path, &history.entries)?;
-        } else {
-            config::save_json(&path, &history)?;
-        }
+        let bytes = history.encode()?;
+        config::save_state(&state.join(FILE_NAME), |file| Ok(file.write_all(&bytes)?))?;
+        history.compact = false;
         *self = history;
         Ok(())
+    }
+
+    fn encode(&mut self) -> Result<Vec<u8>> {
+        #[derive(Serialize)]
+        struct Metadata<'a> {
+            #[serde(with = "config::stored_path::map")]
+            removed: &'a BTreeMap<PathBuf, BTreeMap<String, HashSet<String>>>,
+        }
+
+        let mut bytes = Vec::new();
+        let closing = if self.removed.is_empty() {
+            bytes.push(b'[');
+            b"]".as_slice()
+        } else {
+            serde_json::to_writer(
+                &mut bytes,
+                &Metadata {
+                    removed: &self.removed,
+                },
+            )?;
+            bytes.pop();
+            bytes.extend_from_slice(b",\"entries\":[");
+            b"]}".as_slice()
+        };
+        let budget = STATE_LIMIT - closing.len();
+        ensure!(
+            bytes.len() <= budget,
+            "Conversation deletion history exceeds the storage limit"
+        );
+        let mut kept = 0;
+        for entry in &mut self.entries {
+            let start = bytes.len();
+            if kept > 0 {
+                bytes.push(b',');
+            }
+            let value_start = bytes.len();
+            serde_json::to_writer(&mut bytes, entry)?;
+            if bytes.len() > budget {
+                bytes.truncate(value_start);
+                entry.messages.clear();
+                serde_json::to_writer(&mut bytes, entry)?;
+                if bytes.len() > budget {
+                    bytes.truncate(start);
+                    break;
+                }
+            }
+            kept += 1;
+        }
+        self.entries.truncate(kept);
+        bytes.extend_from_slice(closing);
+        Ok(bytes)
+    }
+}
+
+fn key(item: &HistoryItem) -> HistoryKey {
+    (item.workspace.clone(), item.agent.clone(), item.id.clone())
+}
+
+fn title_stamp(entry: &HistoryItem) -> u64 {
+    let mut hash = DefaultHasher::new();
+    entry.title.hash(&mut hash);
+    entry.local_title.hash(&mut hash);
+    hash.finish()
+}
+
+fn should_rename(saved: &HistoryItem, item: &HistoryItem, update: TitleUpdate) -> bool {
+    if saved.title == item.title && saved.local_title == item.local_title {
+        return false;
+    }
+    match update {
+        TitleUpdate::Fallback => saved.title == NEW_CONVERSATION && item.title != NEW_CONVERSATION,
+        TitleUpdate::Provider => !saved.local_title && item.title != NEW_CONVERSATION,
+        TitleUpdate::Explicit => true,
     }
 }
 
@@ -164,6 +331,19 @@ impl History {
 mod tests {
     use super::*;
     use crate::agents::events::{Message, Role};
+
+    fn entry(root: &Path, agent: &str, id: &str) -> HistoryItem {
+        HistoryItem {
+            workspace: root.into(),
+            agent: agent.into(),
+            id: id.into(),
+            title: id.into(),
+            resumable: true,
+            native_codex: false,
+            local_title: false,
+            messages: VecDeque::new(),
+        }
+    }
 
     #[test]
     fn saved_agent_titles_refresh_cached_history_without_replacing_transcripts() {
@@ -213,23 +393,15 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let workspace = state.path().join("workspace");
         let other = state.path().join("other");
-        let entry = |root: &Path, agent: &str, id: &str| HistoryItem {
-            workspace: root.into(),
-            agent: agent.into(),
-            id: id.into(),
-            title: id.into(),
-            resumable: true,
-            native_codex: false,
-            local_title: false,
-            messages: VecDeque::new(),
-        };
         let mut history = History::default();
-        history.entries.extend([
+        for item in [
             entry(&workspace, "codex", "one"),
             entry(&workspace, "codex", "two"),
             entry(&workspace, "claude", "one"),
             entry(&other, "codex", "one"),
-        ]);
+        ] {
+            history.record(item, TitleUpdate::Fallback, None, true);
+        }
         history.save(state.path()).unwrap();
         let mut stale = History::load(state.path()).unwrap();
         assert_eq!(stale.entries.len(), 4);
@@ -238,9 +410,12 @@ mod tests {
             .remove(state.path(), &workspace, "codex", Some("one"))
             .unwrap();
         assert_eq!(history.entries.len(), 3);
-        stale
-            .entries
-            .push_front(entry(&workspace, "codex", "three"));
+        stale.record(
+            entry(&workspace, "codex", "three"),
+            TitleUpdate::Fallback,
+            None,
+            true,
+        );
         stale.save(state.path()).unwrap();
         assert!(stale.was_removed(&workspace, "codex", "one"));
         assert_eq!(stale.entries.len(), 4);
@@ -260,5 +435,92 @@ mod tests {
                 .iter()
                 .all(|entry| { entry.workspace != workspace || entry.agent != "codex" })
         );
+    }
+
+    #[test]
+    fn stale_windows_keep_newer_titles_and_replies() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let workspace = state.path().join("workspace");
+        let mut first = entry(&workspace, "codex", "one");
+        first
+            .messages
+            .push_back(Message::new(Role::User, "Question".into(), None));
+        let mut history = History::default();
+        history.record(
+            first.clone(),
+            TitleUpdate::Fallback,
+            Some(HistoryItem::transcript_stamp(None)),
+            true,
+        );
+        history.save(state.path())?;
+        let mut stale = History::load(state.path())?;
+        let mut untouched = History::load(state.path())?;
+
+        let origin = HistoryItem::transcript_stamp(Some(&first));
+        let mut newer = first.clone();
+        newer.title = "New title".into();
+        newer
+            .messages
+            .push_back(Message::new(Role::Agent, "New reply".into(), None));
+        history.record(newer, TitleUpdate::Provider, Some(origin), true);
+        history.save(state.path())?;
+
+        untouched.save(state.path())?;
+        first.title = "Old title from a listing".into();
+        first
+            .messages
+            .push_back(Message::new(Role::Agent, "Older reply".into(), None));
+        stale.record(first, TitleUpdate::Provider, Some(origin), true);
+        stale.record(
+            entry(&workspace, "claude", "separate"),
+            TitleUpdate::Fallback,
+            None,
+            true,
+        );
+        stale.save(state.path())?;
+
+        let history = History::load(state.path())?;
+        let saved = history
+            .entries
+            .iter()
+            .find(|item| item.id == "one")
+            .unwrap();
+        assert_eq!(saved.title, "New title");
+        assert_eq!(saved.messages[1].text, "New reply");
+        assert!(history.entries.iter().any(|item| item.id == "separate"));
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_legacy_cache_is_compacted_and_new_writes_fit_the_read_limit() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let workspace = state.path().join("workspace");
+        let entries = (0..6)
+            .map(|index| {
+                let mut item = entry(&workspace, "codex", &format!("session-{index}"));
+                item.messages.push_back(Message::new(
+                    Role::Agent,
+                    "\u{1}".repeat(170 * 1024),
+                    None,
+                ));
+                item
+            })
+            .collect::<Vec<_>>();
+        let path = state.path().join(FILE_NAME);
+        config::save_json(&path, &entries)?;
+        assert!(path.metadata()?.len() > STATE_LIMIT as u64);
+        let mut history = History::load(state.path())?;
+        history.save(state.path())?;
+        assert!(path.metadata()?.len() <= STATE_LIMIT as u64);
+        let mut history = History::load(state.path())?;
+        assert_eq!(history.entries.len(), 6);
+        assert_eq!(
+            history.entries[0].messages[0].text,
+            entries[0].messages[0].text
+        );
+        assert!(history.entries[5].messages.is_empty());
+        history.remove(state.path(), &workspace, "codex", Some("session-5"))?;
+        assert!(History::load(state.path())?.was_removed(&workspace, "codex", "session-5"));
+        Ok(())
     }
 }

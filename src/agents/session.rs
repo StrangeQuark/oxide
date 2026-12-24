@@ -6,6 +6,7 @@ use super::{
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -35,6 +36,18 @@ pub(crate) fn conversation_title(text: &str) -> String {
 }
 
 impl HistoryItem {
+    pub(crate) fn transcript_stamp(entry: Option<&Self>) -> u64 {
+        let mut hash = DefaultHasher::new();
+        for message in entry.into_iter().flat_map(|entry| &entry.messages) {
+            message.role.hash(&mut hash);
+            message.phase.hash(&mut hash);
+            message.turn.hash(&mut hash);
+            message.sent_at.hash(&mut hash);
+            message.text.hash(&mut hash);
+        }
+        hash.finish()
+    }
+
     pub fn repair_legacy_title(&mut self) {
         const LEGACY_LIMIT: usize = 54;
         if !self.local_title
@@ -237,6 +250,8 @@ pub struct Conversation {
     pub draft: Draft,
     pub send_when_ready: bool,
     pub transcript: Transcript,
+    pub(crate) cache_messages: bool,
+    pub(crate) cache_origin: u64,
     pub history_visible: usize,
     pub unknown: VecDeque<String>,
     pub slash: Vec<(String, String)>,
@@ -325,6 +340,8 @@ impl Conversation {
             draft: Draft::default(),
             send_when_ready: false,
             transcript: Transcript::from_cache(entry),
+            cache_messages: false,
+            cache_origin: HistoryItem::transcript_stamp(entry),
             history_visible: 20,
             unknown: VecDeque::new(),
             slash: Vec::new(),
@@ -338,6 +355,7 @@ impl Conversation {
         &self,
         workspace: PathBuf,
         previous: Option<&HistoryItem>,
+        include_messages: bool,
     ) -> Option<HistoryItem> {
         Some(HistoryItem {
             agent: self.profile.clone(),
@@ -350,13 +368,16 @@ impl Conversation {
             ),
             native_codex: self.native_codex,
             local_title: self.local_title,
-            messages: self
-                .transcript
-                .messages
-                .iter()
-                .filter(|message| message.role != Role::Thought && !message.text.is_empty())
-                .cloned()
-                .collect(),
+            messages: if include_messages {
+                self.transcript
+                    .messages
+                    .iter()
+                    .filter(|message| message.role != Role::Thought && !message.text.is_empty())
+                    .cloned()
+                    .collect()
+            } else {
+                VecDeque::new()
+            },
         })
     }
 
@@ -404,6 +425,7 @@ impl Conversation {
                 if let Some(mut replay) = self.replay.take().filter(|_| replace_history) {
                     replay.restore_timestamps(&self.transcript);
                     self.transcript = replay;
+                    self.cache_messages |= !self.transcript.messages.is_empty();
                 }
             }
             Event::ReplayStarted => self.replay = Some(Transcript::default()),
@@ -422,6 +444,7 @@ impl Conversation {
                     .ok()
                     .map(|time| time.as_secs());
                 self.transcript.push(message, false);
+                self.cache_messages = true;
                 self.terminals.clear();
             }
             Event::AgentTurnStarted => {
@@ -495,10 +518,14 @@ impl Conversation {
                 // Live user chunks mirror the locally submitted prompt. Loading uses
                 // a fresh transcript, so each replayed chunk appears just once.
                 if message.role != Role::User || replaying {
+                    self.cache_messages |= !replaying && message.role != Role::Thought;
                     target.push(message, false);
                 }
             }
-            Update::MessageComplete(message) => target.push(message, true),
+            Update::MessageComplete(message) => {
+                self.cache_messages |= !replaying && message.role != Role::Thought;
+                target.push(message, true);
+            }
             Update::ReplayTurn => target.begin(),
             Update::Tool { id, fields } => target.tool(id, fields),
             Update::TurnDiff(diff) => {
@@ -572,7 +599,7 @@ mod tests {
         conversation.apply(Event::PromptStarted(format!("{text}\nMore instructions.")));
         assert_eq!(conversation.title, text);
 
-        let mut old = conversation.metadata(PathBuf::new(), None).unwrap();
+        let mut old = conversation.metadata(PathBuf::new(), None, true).unwrap();
         old.title = text.chars().take(54).collect();
         old.repair_legacy_title();
         assert_eq!(old.title, text);
