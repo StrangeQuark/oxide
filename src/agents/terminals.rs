@@ -22,7 +22,7 @@ pub struct Terminal {
 
 #[derive(Default)]
 struct Output {
-    bytes: Vec<u8>,
+    bytes: std::collections::VecDeque<u8>,
     truncated: bool,
 }
 
@@ -96,8 +96,8 @@ impl Terminal {
     }
 
     pub fn output(&self) -> TerminalOutputResponse {
-        let data = self.data.lock().unwrap();
-        let bytes = &data.bytes;
+        let mut data = self.data.lock().unwrap();
+        let bytes = data.bytes.make_contiguous();
         // Starting mid-sequence is possible when truncating; strip leading
         // continuation bytes and keep the normalized UTF-8 result under the limit.
         let first = bytes

@@ -357,6 +357,15 @@ impl Wire {
                     .take(20)
                     .collect::<Vec<_>>()
                     .join("\n");
+                let text = if text.is_empty()
+                    && item["content"].as_array().is_some_and(|content| {
+                        content.iter().any(|input| matches!(input["type"].as_str(), Some("image" | "localImage")))
+                    })
+                {
+                    "[Image]".into()
+                } else {
+                    text
+                };
                 let mut message = Message::new(Role::User, bounded(&text, 48 * 1024), Some(id));
                 message.sent_at = item["startedAt"].as_u64().or(started_at);
                 self.update(Update::Message(message)).await;
@@ -1028,7 +1037,10 @@ async fn prompt(
         Some(("plan", instruction)) => instruction,
         _ => &text,
     };
-    let mut input = vec![json!({"type":"text","text":input_text})];
+    let mut input = Vec::new();
+    if !input_text.is_empty() {
+        input.push(json!({"type":"text","text":input_text}));
+    }
     let mut images = None;
     for (index, attachment) in attachments.into_iter().enumerate() {
         match attachment {
@@ -1051,7 +1063,12 @@ async fn prompt(
         }
     }
     wire.titles.note_prompt(input_text);
-    wire.events.send(Event::PromptStarted(text)).await;
+    let display = if text.is_empty() {
+        "[Image]".into()
+    } else {
+        text
+    };
+    wire.events.send(Event::PromptStarted(display)).await;
     wire.starting_turn = true;
     wire.images = images;
     let (approval, sandbox) = match config.access {

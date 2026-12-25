@@ -9,7 +9,7 @@ use crate::{
             model_setting, provider_owns, resolve_editor_command, split_command,
         },
         events::{HistoryItem, Message, MessagePhase, Role, Setting},
-        session::{Conversation, NEW_CONVERSATION},
+        session::{Conversation, Draft, NEW_CONVERSATION, SentImage},
     },
     app::{CodexAccount, Dialog, Ide},
     git,
@@ -35,6 +35,8 @@ enum Action {
     Setting(String, Value),
     Attach(bool),
     Image,
+    PreviewDraftImage(usize),
+    PreviewSentImage(SentImage),
     Mention(PathBuf),
     Link(String),
     ReviewChanges { turn: u64, file: usize },
@@ -155,6 +157,70 @@ fn command_suggestions(
 enum MessageIcon {
     Copy,
     Reasoning,
+}
+
+fn attachment_chips(ui: &mut Ui, draft: &mut Draft, queued: bool, action: &mut Option<Action>) {
+    if draft.pending_images > 0 {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.weak("Preparing image…");
+        });
+    }
+    if draft.attachments.is_empty() {
+        return;
+    }
+    let mut remove = None;
+    let layout = Layout::left_to_right(Align::Min).with_main_wrap(true);
+    ui.with_layout(layout, |ui| {
+        for (index, attachment) in draft.attachments.iter().enumerate() {
+            let label = match attachment {
+                Attachment::Text { label, .. } | Attachment::Image { label, .. } => label,
+            };
+            if let Some((_, thumbnail)) = draft.previews.get(index) {
+                let thumbnail_size = egui::vec2(64.0, 50.0);
+                let button_size = thumbnail_size + 2.0 * ui.spacing().button_padding;
+                let remove_width = 20.0;
+                let chip_size = egui::vec2(
+                    button_size.x + ui.spacing().item_spacing.x + remove_width,
+                    button_size.y,
+                );
+                ui.allocate_ui_with_layout(chip_size, Layout::left_to_right(Align::Center), |ui| {
+                    let image = egui::Image::new((thumbnail.id(), thumbnail.resolution_vec2()))
+                        .max_size(thumbnail_size);
+                    if ui
+                        .add(Button::new(image).min_size(button_size))
+                        .on_hover_text(format!("Preview {label}"))
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *action = Some(Action::PreviewDraftImage(index));
+                    }
+                    if ui
+                        .add_enabled(
+                            !queued,
+                            Button::new("×").small().min_size(egui::vec2(remove_width, 0.0)),
+                        )
+                        .on_hover_text(format!("Remove {label}"))
+                        .clicked()
+                    {
+                        remove = Some(index);
+                    }
+                });
+            } else if ui
+                .add_enabled(!queued, Button::new(format!("{label} ×")).small())
+                .on_hover_text(format!("Remove {label}"))
+                .clicked()
+            {
+                remove = Some(index);
+            }
+        }
+    });
+    if let Some(index) = remove {
+        draft.attachments.remove(index);
+        if index < draft.previews.len() {
+            drop(draft.previews.remove(index));
+        }
+    }
 }
 
 impl Ide {
@@ -348,7 +414,11 @@ impl Ide {
     fn composer(&mut self, ui: &mut Ui, index: Option<usize>, native: bool) -> Option<Action> {
         let trusted = self.trusted();
         let workspace = self.workspace.as_ref().map(|workspace| &workspace.root);
-        let files = self.files.as_deref().unwrap_or_default();
+        let files = self
+            .files
+            .as_ref()
+            .map(|f| f.paths.as_slice())
+            .unwrap_or_default();
         let focus = std::mem::take(&mut self.focus_prompt);
         let editor_active = self.selected.is_some();
         let selection = self
@@ -378,10 +448,11 @@ impl Ide {
         };
         let queued = thread.as_ref().is_some_and(|thread| thread.send_when_ready);
         let auth_required = thread.as_ref().is_some_and(|thread| thread.auth_required);
-        let image = thread
-            .as_ref()
-            .and_then(|thread| thread.capabilities.as_ref())
-            .is_some_and(|caps| caps.image);
+        let image = native
+            || thread
+                .as_ref()
+                .and_then(|thread| thread.capabilities.as_ref())
+                .is_some_and(|caps| caps.image);
         let (draft, settings, slash) = match thread {
             Some(thread) => (
                 &mut thread.draft,
@@ -398,6 +469,7 @@ impl Ide {
         };
         let mut action = None;
         let mut needs_files = false;
+        let mut pasted = Vec::new();
 
         Panel::bottom(("prompt-area", key))
             .resizable(false)
@@ -408,27 +480,7 @@ impl Ide {
                     .inner_margin(Margin::symmetric(0, 6)),
             )
             .show(ui, |ui| {
-                if !draft.attachments.is_empty() {
-                    let mut remove = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for (index, attachment) in draft.attachments.iter().enumerate() {
-                            let label = match attachment {
-                                Attachment::Text { label, .. }
-                                | Attachment::Image { label, .. } => label,
-                            };
-                            if ui
-                                .add_enabled(!queued, Button::new(format!("{label} ×")).small())
-                                .on_hover_text("Remove attachment")
-                                .clicked()
-                            {
-                                remove = Some(index);
-                            }
-                        }
-                    });
-                    if let Some(index) = remove {
-                        draft.attachments.remove(index);
-                    }
-                }
+                attachment_chips(ui, draft, queued, &mut action);
                 let id = ui.make_persistent_id(("agent-prompt", &self.agent));
                 let completing_with_tab = ui.input(|input| {
                     input.key_pressed(Key::Tab) && input.modifiers.is_none()
@@ -451,6 +503,18 @@ impl Ide {
                 if focus && !queued {
                     response.request_focus();
                 }
+                if response.has_focus() && !queued {
+                    ui.input_mut(|input| {
+                        input.events.retain(|event| {
+                            if let egui::Event::PasteImage(source) = event {
+                                pasted.push(source.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    });
+                }
                 let text = draft.prompt.trim();
                 let during_turn = if native {
                     slash_command(text).is_some_and(|(command, _)| allowed_during_turn(command))
@@ -459,8 +523,9 @@ impl Ide {
                         resolve_editor_command(&self.agent, slash, &command.to_ascii_lowercase()) == Some("status")
                     })
                 };
-                let send_enabled = ready && (!busy || during_turn) && !queued
-                    && !text.is_empty() && text != "/";
+                let send_enabled = draft.pending_images == 0 && pasted.is_empty()
+                    && ready && (!busy || during_turn) && !queued
+                    && (!text.is_empty() || !draft.previews.is_empty()) && text != "/";
                 let accepted_command = native && !completing_with_tab
                     && completion.accepted.is_some() && slash_command(text).is_some();
                 let enter = response.has_focus() && ui.input_mut(|input| {
@@ -559,6 +624,13 @@ impl Ide {
                     }).response.on_hover_text("Add attachment"); });
                 });
             });
+        for source in pasted {
+            if image {
+                self.queue_image(key, Some(source));
+            } else {
+                self.fail("Connect an image-capable agent before pasting images");
+            }
+        }
         if needs_files {
             self.refresh_files();
         }
@@ -622,7 +694,12 @@ impl Ide {
                     self.report(result);
                 }
             }
-            (Some(key), Action::Image) => self.choose_image(key),
+            (key, Action::Image) => self.choose_image(key),
+            (key, Action::PreviewDraftImage(index)) => {
+                let result = self.preview_draft_image(key, index);
+                self.report(result);
+            }
+            (_, Action::PreviewSentImage(image)) => self.preview_sent_image(image),
             (Some(key), Action::ReviewChanges { turn, file }) => {
                 self.show_dialog(Dialog::TurnDiff { key, turn, file })
             }
@@ -1036,7 +1113,8 @@ fn render_turn(
             .enumerate()
             .filter(|(_, item)| item.role == Role::User)
         {
-            ui.push_id(("prompt", index), |ui| user_bubble(ui, message, action));
+            let images = transcript.images.get(&turn).map_or(&[][..], Vec::as_slice);
+            ui.push_id(("prompt", index), |ui| user_bubble(ui, message, images, action));
         }
 
         if working {
@@ -1213,7 +1291,12 @@ pub(super) fn diff_counts(ui: &mut Ui, added: usize, removed: usize) {
     });
 }
 
-fn user_bubble(ui: &mut Ui, message: &Message, action: &mut Option<Action>) {
+fn user_bubble(
+    ui: &mut Ui,
+    message: &Message,
+    images: &[SentImage],
+    action: &mut Option<Action>,
+) {
     let bubble = ui
         .with_layout(Layout::right_to_left(Align::Min), |ui| {
             let width = ui.available_width() * 0.8;
@@ -1222,7 +1305,26 @@ fn user_bubble(ui: &mut Ui, message: &Message, action: &mut Option<Action>) {
                     .fill(ui.visuals().faint_bg_color)
                     .corner_radius(10)
                     .inner_margin(Margin::symmetric(11, 8))
-                    .show(ui, |ui| render_message(ui, &message.text, action))
+                    .show(ui, |ui| {
+                        for image in images {
+                            let texture = &image.thumbnail;
+                            let size = texture.resolution_vec2();
+                            let scale = (ui.available_width() / size.x).min(1.0);
+                            let thumbnail = egui::Image::new((texture.id(), size * scale))
+                                .sense(egui::Sense::click());
+                            if ui
+                                .add(thumbnail)
+                                .on_hover_text(format!("Preview {}", image.stored.label))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                *action = Some(Action::PreviewSentImage(image.clone()));
+                            }
+                        }
+                        if images.is_empty() || message.text != "[Image]" {
+                            render_message(ui, &message.text, action);
+                        }
+                    })
                     .response
                     .rect
             })
@@ -1665,4 +1767,120 @@ fn console_output(ui: &mut Ui, output: &str) {
     ScrollArea::both().max_height(170.0).show(ui, |ui| {
         ui.monospace(output);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clicking_a_sent_thumbnail_requests_the_image_preview() {
+        let ctx = egui::Context::default();
+        let image = SentImage {
+            stored: crate::agents::events::StoredImage {
+                id: "test".into(),
+                label: "Screenshot.png".into(),
+                data: Default::default(),
+            },
+            thumbnail: ctx.load_texture(
+                "sent thumbnail",
+                egui::ColorImage::filled([64, 34], egui::Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            ),
+        };
+        let message = Message::new(Role::User, "[Image]".into(), None);
+        let mut action = None;
+        let mut render = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| user_bubble(ui, &message, std::slice::from_ref(&image), &mut action),
+            );
+            output.textures_delta.clear();
+            ctx.tessellate(output.shapes, output.pixels_per_point)
+        };
+
+        let position = render(Vec::new())
+            .iter()
+            .find_map(|item| match &item.primitive {
+                egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == image.thumbnail.id() => {
+                    Some(mesh.calc_bounds().center())
+                }
+                _ => None,
+            })
+            .expect("sent thumbnail should be painted");
+
+        for pressed in [true, false] {
+            render(vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(matches!(action, Some(Action::PreviewSentImage(image)) if image.stored.label == "Screenshot.png"));
+    }
+
+    #[test]
+    fn attachment_thumbnails_align_and_wrap() {
+        let ctx = egui::Context::default();
+        let mut draft = Draft::default();
+        for index in 0..5 {
+            let texture = ctx.load_texture(
+                "test thumbnail",
+                egui::ColorImage::filled([64, 34], egui::Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            );
+            draft.attachments.push(Attachment::Image {
+                label: format!("Image {index}"),
+                mime: "image/png".into(),
+                data: Vec::new(),
+            });
+            draft.previews.push((index, texture));
+        }
+
+        for (width, images_per_row) in [(650.0, 5), (300.0, 2)] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| attachment_chips(ui, &mut draft, false, &mut None),
+            );
+            output.textures_delta.clear();
+            let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let positions: Vec<_> = draft
+                .previews
+                .iter()
+                .map(|(_, texture)| {
+                    primitives
+                        .iter()
+                        .find_map(|item| match &item.primitive {
+                            egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == texture.id() => {
+                                Some(mesh.calc_bounds().min)
+                            }
+                            _ => None,
+                        })
+                        .expect("thumbnail should be painted")
+                })
+                .collect();
+
+            for row in positions.chunks(images_per_row) {
+                assert!(row.iter().all(|position| position.y == row[0].y), "{width}: {positions:?}");
+                assert!(row.windows(2).all(|pair| pair[0].x < pair[1].x));
+            }
+            if images_per_row < positions.len() {
+                assert!(positions[images_per_row].y > positions[0].y);
+                assert_eq!(positions[images_per_row].x, positions[0].x);
+            }
+        }
+    }
 }

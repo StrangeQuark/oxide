@@ -712,11 +712,23 @@ pub async fn file_diff(
 }
 
 pub fn text_diff(before: &str, after: &str) -> Diff {
-    unified_diff(before, after)
-        .lines()
+    let patch = unified_diff(before, after);
+    let mut lines = patch.lines();
+    let mut diff: Diff = lines
+        .by_ref()
         .take(DIFF_LINE_LIMIT)
         .map(patch_line)
-        .collect()
+        .collect();
+    if lines.next().is_some() {
+        diff.insert(
+            0,
+            (
+                ChangeTag::Equal,
+                format!("[Diff truncated to the first {DIFF_LINE_LIMIT} lines]"),
+            ),
+        );
+    }
+    diff
 }
 
 fn unified_diff(before: &str, after: &str) -> String {

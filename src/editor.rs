@@ -1,6 +1,6 @@
 mod large;
 
-use crate::workspace::{EDIT_LIMIT, Workspace};
+use crate::workspace::Workspace;
 use anyhow::{Result, bail};
 use eframe::egui::{self, Color32, FontId, TextFormat, text::LayoutJob};
 pub(crate) use large::{FILE_LIMIT, LargeDocument};
@@ -314,6 +314,31 @@ fn edit_between(old: &str, new: &str) -> InputEdit {
     }
 }
 
+pub struct Save {
+    pub path: PathBuf,
+    base: ropey::Rope,
+    text: ropey::Rope,
+    state: Option<u64>,
+    pub expected: Option<Conflict>,
+}
+
+impl Save {
+    pub fn write(&mut self, workspace: &Workspace) -> Result<()> {
+        let disk = workspace.read_optional(&self.path, FILE_LIMIT);
+        let matches = match &self.expected {
+            Some(Conflict::Changed(text)) => matches!(&disk, Ok(Some(current)) if current == text),
+            Some(Conflict::Missing) => matches!(&disk, Ok(None)),
+            _ => matches!(&disk, Ok(Some(current)) if self.base == current.as_str()),
+        };
+        if !matches {
+            self.expected = Some(Document::conflict_for(disk));
+            bail!("The disk version changed. Resolve the conflict before saving.");
+        }
+        workspace.atomic_write(&self.path, &self.text.to_string(), matches!(disk, Ok(None)))
+    }
+}
+
+#[derive(Clone)]
 pub enum Conflict {
     Changed(String),
     Missing,
@@ -361,6 +386,27 @@ impl Document {
             epoch: 0,
             revision: 0,
         }
+    }
+
+    pub(crate) fn prepare_input(&mut self, incoming: usize) {
+        if self.large.is_some()
+            || (self.text.len().saturating_add(incoming) <= VIRTUAL_EDITOR_THRESHOLD
+                && !self.text.lines().any(|line| line.len() > 16 * 1024))
+        {
+            return;
+        }
+        let mut large = LargeDocument::new(&self.text);
+        if self.base != self.text {
+            large.set_recovered_base(&self.base);
+        }
+        if let Some(range) = self.jump.take().or(self.selection.take()) {
+            large.anchor = range.start.min(large.rope.len_chars());
+            large.caret = range.end.min(large.rope.len_chars());
+        }
+        self.base = String::new();
+        self.text = String::new();
+        self.syntax = None;
+        self.large = Some(large);
     }
 
     pub fn widget_id(&self) -> egui::Id {
@@ -434,30 +480,42 @@ impl Document {
         doc
     }
 
-    pub fn save(&mut self, workspace: &Workspace, overwrite: bool) -> Result<()> {
-        let mut dirty = workspace.dirty.lock().unwrap();
-        let disk = workspace.read_optional(&self.path, FILE_LIMIT);
-        let expected = match (overwrite, &self.conflict) {
-            (true, Some(Conflict::Changed(text))) => {
-                matches!(&disk, Ok(Some(disk)) if disk == text)
-            }
-            (true, Some(Conflict::Missing)) => matches!(&disk, Ok(None)),
-            _ => matches!(&disk, Ok(Some(disk)) if self.base_is(disk)),
-        };
-        if !expected {
-            self.conflict = Some(Self::conflict_for(disk));
-            bail!("The disk version changed. Resolve the conflict before saving.");
+    pub fn snapshot_for_save(&self, overwrite: bool) -> Save {
+        let (base, text) = self.recovery_buffers();
+        Save {
+            path: self.path.clone(),
+            base,
+            text,
+            state: self.large.as_ref().map(|l| l.state_id()),
+            expected: if overwrite {
+                self.conflict.clone()
+            } else {
+                None
+            },
         }
-        let create = matches!(disk, Ok(None));
-        workspace.atomic_write(&self.path, &self.content(), create)?;
+    }
+
+    pub fn finish_save(&mut self, save: Save) {
         if let Some(large) = &mut self.large {
-            large.mark_saved();
+            large.mark_saved(save.text, save.state);
         } else {
-            self.base.clone_from(&self.text);
+            self.base = save.text.to_string();
         }
         self.revision = self.revision.wrapping_add(1);
         self.conflict = None;
-        dirty.remove(&self.path);
+    }
+
+    #[cfg(test)]
+    pub fn save(&mut self, workspace: &Workspace, overwrite: bool) -> Result<()> {
+        let mut save = self.snapshot_for_save(overwrite);
+        if let Err(error) = save.write(workspace) {
+            if save.expected.is_some() {
+                self.conflict = save.expected;
+            }
+            return Err(error);
+        }
+        self.finish_save(save);
+        self.set_dirty(workspace);
         Ok(())
     }
 
@@ -571,33 +629,15 @@ impl Document {
                 .map_or(self.text.len(), |(offset, _)| offset)
         };
         let bytes = byte(range.start)..byte(range.end);
-        if self.text.len() - bytes.len() + replacement.len() > EDIT_LIMIT {
+        if self.text.len() - bytes.len() + replacement.len() > FILE_LIMIT
+            || replacement.contains('\0')
+        {
             return false;
         }
         self.text.replace_range(bytes, replacement);
+        let end = range.start + replacement.chars().count();
+        self.selection = Some(end..end);
         true
-    }
-
-    pub(crate) fn replace_all(&mut self, query: &str, replacement: &str) -> bool {
-        let text = self.content();
-        let count = text.matches(query).count();
-        let limit = if self.large.is_some() {
-            FILE_LIMIT
-        } else {
-            EDIT_LIMIT
-        };
-        let size = (text.len() - count * query.len())
-            .saturating_add(count.saturating_mul(replacement.len()));
-        if count == 0 || size > limit || query == replacement || replacement.contains('\0') {
-            return false;
-        }
-        let replacement = text.replace(query, replacement);
-        if let Some(large) = &mut self.large {
-            large.replace(0..large.rope.len_chars(), &replacement)
-        } else {
-            self.text = replacement;
-            true
-        }
     }
 
     pub fn set_dirty(&self, workspace: &Workspace) {
@@ -608,6 +648,22 @@ impl Document {
             dirty.remove(&self.path);
         }
     }
+}
+
+pub fn replace_all(text: &str, query: &str, replacement: &str) -> Result<Option<String>> {
+    if query.is_empty() || query == replacement {
+        return Ok(None);
+    }
+    let count = text.matches(query).count();
+    if count == 0 {
+        return Ok(None);
+    }
+    let size =
+        (text.len() - count * query.len()).saturating_add(count.saturating_mul(replacement.len()));
+    if size > FILE_LIMIT || replacement.contains('\0') {
+        bail!("Edit rejected. Text must fit within 16 MiB and contain no NUL characters.");
+    }
+    Ok(Some(text.replace(query, replacement)))
 }
 
 pub fn label(path: &Path) -> String {
@@ -711,5 +767,69 @@ mod tests {
         document.save(&workspace, true).unwrap();
         assert_eq!(workspace.read(&path, 512).unwrap(), "editor version");
         assert!(!document.dirty());
+    }
+
+    #[test]
+    fn edits_during_background_save_remain_dirty() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let workspace = Workspace::open(root.path())?;
+        for original in ["abc".into(), "abc".repeat(50000)] {
+            let path = workspace.root.join(original.len().to_string());
+            workspace.atomic_write(&path, &original, true)?;
+            let mut doc = Document::load(&workspace, path.clone())?;
+            let edit = |doc: &mut Document, value: &str| {
+                if let Some(large) = &mut doc.large {
+                    assert!(large.replace(0..1, value));
+                } else {
+                    doc.text.replace_range(0..1, value);
+                }
+            };
+            edit(&mut doc, "1");
+            let mut save = doc.snapshot_for_save(false);
+            edit(&mut doc, "2");
+            save.write(&workspace)?;
+            doc.finish_save(save);
+            assert!(doc.dirty());
+            assert!(doc.content().starts_with('2'));
+            assert!(workspace.read(&path, FILE_LIMIT)?.starts_with('1'));
+            doc.save(&workspace, false)?;
+            assert!(!doc.dirty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replace_all_is_bounded_and_undoable() {
+        assert!(replace_all("aa", "a", &"a".repeat(FILE_LIMIT / 2 + 1)).is_err());
+        let mut doc = LargeDocument::new("a a");
+        let original = doc.rope.clone();
+        let replaced = replace_all("a a", "a", "bb").unwrap().unwrap();
+        doc.apply_replacement(LargeDocument::new(&replaced));
+        assert_eq!(doc.rope, "bb bb");
+        assert!(!doc.rope.is_instance(&original));
+        assert!(doc.undo(false));
+        assert_eq!(doc.rope, "a a");
+        assert!(!doc.dirty());
+    }
+
+    #[test]
+    fn large_paste_promotes_without_truncating() {
+        let mut d = Document::new("a".into(), "abc".into());
+        d.selection = Some(1..2);
+        let text = "x".repeat(200000);
+        d.prepare_input(text.len());
+        let large = d.large.as_mut().unwrap();
+        assert!(large.replace(large.selection(), &text));
+        assert_eq!(large.rope, format!("a{text}c").as_str());
+        assert!(large.undo(false));
+        assert!(!large.dirty());
+    }
+    #[test]
+    fn replace_advances_from_new_end() {
+        let mut d = Document::new("a".into(), "foofoofoo".into());
+        d.selection = Some(0..3);
+        assert!(d.replace_selected("foo", ""));
+        assert!(d.find_next("foo"));
+        assert_eq!(d.jump, Some(0..3));
     }
 }

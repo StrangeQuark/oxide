@@ -113,7 +113,17 @@ async fn codex_draft_options_are_available_before_opening_and_used_on_the_first_
             1,
             Command::Prompt {
                 text: "Check the first turn settings".into(),
-                attachments: vec![],
+                attachments: vec![Attachment::Image {
+                    label: "Clipboard.png".into(),
+                    mime: "image/png".into(),
+                    data: {
+                        let mut png = std::io::Cursor::new(Vec::new());
+                        image::RgbaImage::from_pixel(2, 1, image::Rgba([255, 0, 0, 255]))
+                            .write_to(&mut png, image::ImageFormat::Png)
+                            .unwrap();
+                        png.into_inner()
+                    },
+                }],
             },
         )
         .unwrap();

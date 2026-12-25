@@ -8,14 +8,11 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
-pub const EDIT_LIMIT: usize = 384 * 1024;
+pub const EDIT_LIMIT: usize = 16 * 1024 * 1024;
 pub const TEXT_LIMIT: usize = 1024 * 1024;
 pub const CHANGE_LIMIT: usize = 256 * 1024;
 const MAX_TREE_CHILDREN: usize = 4000;
@@ -500,41 +497,112 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn watch(
-        &self,
-        ctx: eframe::egui::Context,
-    ) -> Result<(RecommendedWatcher, Arc<AtomicBool>)> {
-        let changed = Arc::new(AtomicBool::new(false));
-        let notify = changed.clone();
+    pub fn watch(&self, ctx: eframe::egui::Context) -> Result<WorkspaceWatch> {
+        let changes = Arc::new(Mutex::new(Changes::default()));
+        let changed = changes.clone();
         let mut watch =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if (event.is_err() || event.is_ok_and(|event| !event.kind.is_access()))
-                    && !notify.swap(true, Ordering::AcqRel)
-                {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(180));
+                let mut pending = changed.lock().unwrap();
+                let idle = pending.paths.is_empty() && !pending.all;
+                pending.record(event);
+                if idle && (pending.all || !pending.paths.is_empty()) {
+                    ctx.request_repaint_after(Duration::from_millis(180));
                 }
             })?;
         watch.watch(&self.root, RecursiveMode::Recursive)?;
-        Ok((watch, changed))
+        Ok((watch, changes))
     }
 }
 
-pub fn append_tail(buffer: &mut Vec<u8>, bytes: &[u8], limit: usize) -> bool {
+pub type WorkspaceWatch = (RecommendedWatcher, Arc<Mutex<Changes>>);
+#[derive(Default)]
+pub struct Changes {
+    pub paths: HashSet<PathBuf>,
+    pub all: bool,
+    pub listing: bool,
+}
+
+impl Changes {
+    fn record(&mut self, event: notify::Result<notify::Event>) {
+        use notify::{EventKind, event::ModifyKind};
+        if self.all {
+            return;
+        }
+        if let Ok(event) = event
+            && !event.need_rescan()
+            && !event.paths.is_empty()
+            && !matches!(event.kind, EventKind::Any | EventKind::Other)
+            && self.paths.len() + event.paths.len() <= 4096
+        {
+            if event.kind.is_access() {
+                return;
+            }
+            self.listing |= !matches!(
+                event.kind,
+                EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
+            );
+            self.paths.extend(event.paths);
+        } else {
+            self.all = true;
+            self.listing = true;
+            self.paths.clear();
+        }
+    }
+}
+
+pub fn append_tail(
+    buffer: &mut std::collections::VecDeque<u8>,
+    bytes: &[u8],
+    limit: usize,
+) -> bool {
     if bytes.len() >= limit {
         let truncated = !buffer.is_empty() || bytes.len() > limit;
         buffer.clear();
-        buffer.extend_from_slice(&bytes[bytes.len() - limit..]);
+        buffer.extend(&bytes[bytes.len() - limit..]);
         return truncated;
     }
     let discard = (buffer.len() + bytes.len()).saturating_sub(limit);
     buffer.drain(..discard);
-    buffer.extend_from_slice(bytes);
+    buffer.extend(bytes);
     discard > 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_distinguishes_writes_from_directory_changes() {
+        use notify::{
+            Event, EventKind,
+            event::{CreateKind, DataChange, ModifyKind},
+        };
+        let mut batch = Changes::default();
+        let path = PathBuf::from("/repo/a");
+        batch.record(Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+            DataChange::Content,
+        )))
+        .add_path(path.clone())));
+        assert!(!batch.listing && !batch.all && batch.paths.contains(&path));
+        batch.record(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path("/repo/b".into())
+        ));
+        assert!(batch.listing && !batch.all);
+        batch.record(Ok(Event::new(EventKind::Any)));
+        assert!(batch.all && batch.listing);
+    }
+
+    #[test]
+    fn rolling_output_retains_only_the_tail() {
+        let mut ring = std::collections::VecDeque::new();
+        assert!(!append_tail(&mut ring, b"abc", 4));
+        assert!(append_tail(&mut ring, b"de", 4));
+        assert_eq!(ring.make_contiguous(), b"bcde");
+        assert!(append_tail(&mut ring, b"fghijk", 4));
+        assert_eq!(ring.make_contiguous(), b"hijk");
+        assert!(append_tail(&mut ring, b"x", 0));
+        assert!(ring.is_empty());
+    }
 
     #[test]
     fn tree_batches_external_changes_before_rescanning() {

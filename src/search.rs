@@ -31,6 +31,61 @@ pub fn files(root: &Path, abort: &CancellationToken) -> Vec<PathBuf> {
         .collect()
 }
 
+#[derive(Default)]
+pub struct FileIndex {
+    pub paths: Vec<PathBuf>,
+    normalized: Vec<String>,
+    query: Option<String>,
+    ranked: Vec<usize>,
+}
+
+impl FileIndex {
+    pub fn build(root: &Path, abort: &CancellationToken) -> Self {
+        let paths = files(root, abort);
+        let normalized = paths
+            .iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .to_lowercase()
+            })
+            .collect();
+        Self {
+            paths,
+            normalized,
+            ..Default::default()
+        }
+    }
+
+    pub fn rank(&mut self, query: &str) {
+        if self.query.as_deref() == Some(query) {
+            return;
+        }
+        self.query = Some(query.to_owned());
+        let needle = query.to_lowercase();
+        if needle.is_empty() {
+            self.ranked = (0..self.paths.len()).collect();
+            return;
+        }
+        let mut hits: Vec<_> = self
+            .normalized
+            .iter()
+            .enumerate()
+            .filter_map(|(i, path)| {
+                let pos = path.find(&needle)?;
+                let name = path.rsplit(std::path::MAIN_SEPARATOR).next()?;
+                Some((!name.starts_with(&needle), pos, path, i))
+            })
+            .collect();
+        hits.sort_unstable();
+        self.ranked = hits.into_iter().map(|hit| hit.3).collect();
+    }
+    pub fn matches(&self) -> &[usize] {
+        &self.ranked
+    }
+}
+
 pub struct Hit {
     pub path: PathBuf,
     pub line: usize,
@@ -166,6 +221,22 @@ pub async fn query(
 mod tests {
     use super::*;
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    #[test]
+    fn quick_open_ranks_prefixes_and_reuses_results() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::write(root.path().join("prefixFoo"), "")?;
+        std::fs::write(root.path().join("Foo.rs"), "")?;
+        let mut index = FileIndex::build(root.path(), &CancellationToken::new());
+        index.rank("FOO");
+        assert_eq!(index.paths[index.matches()[0]], root.path().join("Foo.rs"));
+        let cached = index.matches().as_ptr();
+        index.rank("FOO");
+        assert_eq!(cached, index.matches().as_ptr());
+        index.rank("missing");
+        assert!(index.matches().is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn search_reads_one_hit_per_line_and_preserves_raw_filenames() -> Result<()> {
