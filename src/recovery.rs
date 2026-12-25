@@ -46,7 +46,7 @@ pub(crate) struct Journal {
     root: PathBuf,
     workspace: PathBuf,
     pub pending: Vec<Backup>,
-    active: BTreeMap<PathBuf, (Backup, Option<u64>)>,
+    active: BTreeMap<PathBuf, (Backup, Option<u64>, u64)>,
 }
 
 pub(crate) struct Checkpoint {
@@ -119,11 +119,20 @@ impl Journal {
                 continue;
             }
             let relative = doc.path.strip_prefix(&self.workspace)?;
+            // A clean tab can reload from disk between two checkpoints.
+            // Never encode a delta against a base from an earlier editor epoch.
+            if self
+                .active
+                .get(&doc.path)
+                .is_some_and(|entry| entry.2 != doc.epoch)
+            {
+                self.clear(&doc.path)?;
+            }
             if !self.active.contains_key(&doc.path) {
                 self.active
-                    .insert(doc.path.clone(), (self.create(relative)?, None));
+                    .insert(doc.path.clone(), (self.create(relative)?, None, doc.epoch));
             }
-            let (backup, revision) = self.active.get_mut(&doc.path).unwrap();
+            let (backup, revision, _) = self.active.get_mut(&doc.path).unwrap();
             if force || *revision != Some(doc.revision) {
                 let (base, text) = doc.recovery_buffers();
                 work.push(Checkpoint {
@@ -166,13 +175,13 @@ impl Journal {
     }
 
     pub fn retry_writes(&mut self) {
-        for (_, revision) in self.active.values_mut() {
+        for (_, revision, _) in self.active.values_mut() {
             *revision = None;
         }
     }
 
     pub fn clear(&mut self, path: &Path) -> Result<()> {
-        if let Some((backup, _)) = self.active.remove(path) {
+        if let Some((backup, _, _)) = self.active.remove(path) {
             backup.discard()?;
         }
         Ok(())
@@ -180,7 +189,8 @@ impl Journal {
 
     pub fn adopt(&mut self, index: usize, path: PathBuf) -> Result<()> {
         self.clear(&path)?;
-        self.active.insert(path, (self.pending.remove(index), None));
+        self.active
+            .insert(path, (self.pending.remove(index), None, 0));
         Ok(())
     }
 
@@ -529,7 +539,7 @@ mod tests {
         );
         documents[0].revision += 1;
         Checkpoint::write_all(journal.collect(&documents, false)?)?;
-        let (backup, _) = &journal.active[&path];
+        let (backup, _, _) = &journal.active[&path];
         assert_eq!(
             fs::metadata(backup.inner.directory.join("base"))?.len(),
             base.len() as u64
@@ -569,6 +579,32 @@ mod tests {
         assert!(!Document::recovered(path, base, draft, disk).dirty());
         journal.discard(0)?;
         assert!(journal.pending.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_after_clean_reload_uses_new_base() -> anyhow::Result<()> {
+        let t = tempfile::tempdir()?;
+        let root = t.path().join("repo");
+        fs::create_dir(&root)?;
+        let w = Workspace::open(&root)?;
+        let p = root.join("a");
+        fs::write(&p, "AAAA")?;
+        let mut j = Journal::open(t.path(), &w)?;
+        let mut d = Document::load(&w, p.clone())?;
+        d.text.push('1');
+        d.revision += 1;
+        Checkpoint::write_all(j.collect(std::slice::from_ref(&d), false)?)?;
+        d.text.pop();
+        d.revision += 1;
+        fs::write(&p, "BBBB")?;
+        d.refresh(w.read_optional(&p, FILE_LIMIT));
+        d.text.push('2');
+        d.revision += 1;
+        Checkpoint::write_all(j.collect(&[d], true)?)?;
+        drop(j);
+        let j = Journal::open(t.path(), &w)?;
+        assert_eq!(j.pending[0].read()?.1, "BBBB2");
         Ok(())
     }
 }

@@ -79,6 +79,7 @@ impl Ide {
     }
 
     pub(crate) fn keep_edits_and_quit(&mut self) -> Result<()> {
+        ensure!(!self.file_busy(), "Wait for the file operation to finish");
         self.flush_recovery()?;
         self.close_ok = true;
         self.ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -92,21 +93,35 @@ impl Ide {
             .context("That recovery copy is no longer available")
     }
 
-    pub(crate) fn compare_recovery(&self, index: usize) -> Result<Dialog> {
-        let backup = self.pending_recovery(index)?;
-        let workspace = self.workspace()?;
-        let path = workspace.root.join(backup.relative());
-        let (_, text) = backup.read()?;
-        let disk = workspace
-            .read_optional(&path, FILE_LIMIT)?
-            .unwrap_or_default();
-        Ok(Dialog::RecoveryDiff {
-            title: format!("Disk → recovered {}", backup.relative().display()),
-            lines: git::text_diff(&disk, &text),
-        })
+    pub(crate) fn compare_recovery(&mut self, index: usize) -> Result<Dialog> {
+        let backup = self.pending_recovery(index)?.clone();
+        let workspace = self.workspace()?.clone();
+        let id = self.sequence();
+        self.job(
+            async move {
+                let result = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let path = workspace.root.join(backup.relative());
+                    let (_, text) = backup.read()?;
+                    let disk = workspace
+                        .read_optional(&path, FILE_LIMIT)?
+                        .unwrap_or_default();
+                    Ok((
+                        format!("Disk → recovered {}", backup.relative().display()),
+                        git::text_diff(&disk, &text),
+                    ))
+                })
+                .await
+                .map_err(Into::into)
+                .and_then(|r| r);
+                Task::Compared(id, result)
+            },
+            false,
+        );
+        Ok(Dialog::Comparing(id))
     }
 
     pub(crate) fn restore_recovery(&mut self, index: usize) -> Result<()> {
+        ensure!(!self.file_busy(), "Wait for the file operation to finish");
         let workspace = self.workspace()?.clone();
         let backup = self.pending_recovery(index)?;
         let path = workspace.root.join(backup.relative());

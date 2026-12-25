@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
-    io,
+    fs, io,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -52,6 +52,17 @@ pub(crate) struct History {
 enum SavedHistory {
     Current(History),
     Legacy(VecDeque<HistoryItem>),
+}
+
+fn image_dir(state: &Path) -> PathBuf {
+    state.join("conversation-images")
+}
+
+pub(super) fn image_path(state: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty() || id.len() > 80 || !id.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-') {
+        return None;
+    }
+    Some(image_dir(state).join(id))
 }
 
 impl History {
@@ -247,7 +258,30 @@ impl History {
         edit(&mut history);
         history.trim();
         let bytes = history.encode()?;
+        let mut live_images = HashSet::new();
+        for image in history.entries.iter_mut()
+            .flat_map(|entry| &mut entry.messages)
+            .flat_map(|message| &mut message.images)
+        {
+            if let Some(path) = image_path(state, &image.id) {
+                if live_images.insert(image.id.clone()) && !image.data.is_empty() && !path.is_file() {
+                    config::save_state(&path, |file| Ok(file.write_all(&image.data)?))?;
+                }
+                image.data = Default::default();
+            }
+        }
         config::save_state(&state.join(FILE_NAME), |file| Ok(file.write_all(&bytes)?))?;
+        // Only prune after committing history, while still holding its lock.
+        if let Ok(files) = fs::read_dir(image_dir(state)) {
+            for file in files.flatten() {
+                if let Some(id) = file.file_name().to_str()
+                    && !live_images.contains(id)
+                    && image_path(state, id).is_some()
+                {
+                    let _ = fs::remove_file(file.path());
+                }
+            }
+        }
         history.compact = false;
         *self = history;
         Ok(())
@@ -343,6 +377,39 @@ mod tests {
             local_title: false,
             messages: VecDeque::new(),
         }
+    }
+
+    #[test]
+    fn sent_image_bytes_survive_history_reload_and_are_removed_with_the_chat() -> Result<()> {
+        use crate::agents::events::StoredImage;
+
+        let state = tempfile::tempdir()?;
+        let workspace = state.path().join("workspace");
+        let mut chat = entry(&workspace, "codex", "chat");
+        let mut message = Message::new(Role::User, "[Image]".into(), None);
+        let data = vec![42; 2 * 1024 * 1024];
+        message.images.push(StoredImage {
+            id: "123-456-1".into(),
+            label: "Screenshot.png".into(),
+            data: data.clone().into(),
+        });
+        chat.messages.push_back(message);
+
+        let mut history = History::default();
+        history.record(chat, TitleUpdate::Fallback, None, true);
+        history.save(state.path())?;
+
+        let mut reopened = History::load(state.path())?;
+        let image = &reopened.entries[0].messages[0].images[0];
+        assert_eq!(image.label, "Screenshot.png");
+        assert!(image.data.is_empty());
+        let path = image_path(state.path(), &image.id).unwrap();
+        assert_eq!(fs::read(&path)?, data);
+        assert!(fs::metadata(state.path().join(FILE_NAME))?.len() < 1024);
+
+        reopened.remove(state.path(), &workspace, "codex", Some("chat"))?;
+        assert!(!path.exists());
+        Ok(())
     }
 
     #[test]

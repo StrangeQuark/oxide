@@ -3,6 +3,7 @@ use super::{
     changes::{FileChange, MAX_FILES, ReportedEdit, TurnChanges},
     events::*,
 };
+use eframe::egui::TextureHandle;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -44,6 +45,9 @@ impl HistoryItem {
             message.turn.hash(&mut hash);
             message.sent_at.hash(&mut hash);
             message.text.hash(&mut hash);
+            for image in &message.images {
+                image.id.hash(&mut hash);
+            }
         }
         hash.finish()
     }
@@ -65,10 +69,18 @@ impl HistoryItem {
     }
 }
 
+#[derive(Clone)]
+pub struct SentImage {
+    pub stored: StoredImage,
+    pub thumbnail: TextureHandle,
+}
+
 #[derive(Default)]
 pub struct Transcript {
     pub messages: VecDeque<Message>,
+    pub images: BTreeMap<u64, Vec<SentImage>>,
     pub tools: VecDeque<Tool>,
+    tool_bytes: usize,
     pub plan: Value,
     pub turn: u64,
     pub active: bool,
@@ -79,6 +91,7 @@ pub struct Tool {
     pub id: String,
     pub turn: u64,
     pub fields: Value,
+    bytes: usize,
 }
 
 impl Transcript {
@@ -146,7 +159,7 @@ impl Transcript {
         self.trim();
     }
 
-    fn restore_timestamps(&mut self, cached: &Self) {
+    fn restore_prompt_metadata(&mut self, cached: &Self) {
         let mut sent = cached
             .messages
             .iter()
@@ -162,6 +175,10 @@ impl Transcript {
             if let Some(item) = candidates.find(|item| item.text == message.text) {
                 sent = candidates;
                 message.sent_at = item.sent_at.or(message.sent_at);
+                message.images.clone_from(&item.images);
+                if let Some(images) = cached.images.get(&item.turn) {
+                    self.images.insert(message.turn, images.clone());
+                }
             }
         }
     }
@@ -171,6 +188,9 @@ impl Transcript {
         while self.messages.len() > MAX_MESSAGES || length > CACHE_BYTES {
             if let Some(old) = self.messages.pop_front() {
                 length -= old.text.len();
+                if old.role == Role::User {
+                    self.images.remove(&old.turn);
+                }
             }
         }
     }
@@ -183,23 +203,22 @@ impl Transcript {
         {
             if let (Some(current), Value::Object(fields)) = (tool.fields.as_object_mut(), fields) {
                 current.extend(fields);
+                self.tool_bytes -= tool.bytes;
+                tool.bytes = tool.fields.to_string().len();
+                self.tool_bytes += tool.bytes;
             }
         } else {
+            let bytes = fields.to_string().len();
+            self.tool_bytes += bytes;
             self.tools.push_back(Tool {
+                bytes,
                 id,
                 turn: self.turn,
                 fields,
             });
         }
-        while self.tools.len() > 32
-            || self
-                .tools
-                .iter()
-                .map(|tool| tool.fields.to_string().len())
-                .sum::<usize>()
-                > 384 * 1024
-        {
-            self.tools.pop_front();
+        while self.tools.len() > 32 || self.tool_bytes > 384 * 1024 {
+            self.tool_bytes -= self.tools.pop_front().unwrap().bytes;
         }
     }
 
@@ -222,6 +241,8 @@ fn trim_tail(text: &mut String, limit: usize) {
 
 #[derive(Default)]
 pub struct Draft {
+    pub pending_images: usize,
+    pub previews: Vec<(u64, TextureHandle)>,
     pub ide_context: bool,
     pub prompt: String,
     pub attachments: Vec<Attachment>,
@@ -250,6 +271,7 @@ pub struct Conversation {
     pub draft: Draft,
     pub send_when_ready: bool,
     pub transcript: Transcript,
+    pub(crate) pending_prompt_images: Vec<SentImage>,
     pub(crate) cache_messages: bool,
     pub(crate) cache_origin: u64,
     pub history_visible: usize,
@@ -340,6 +362,7 @@ impl Conversation {
             draft: Draft::default(),
             send_when_ready: false,
             transcript: Transcript::from_cache(entry),
+            pending_prompt_images: Vec::new(),
             cache_messages: false,
             cache_origin: HistoryItem::transcript_stamp(entry),
             history_visible: 20,
@@ -423,9 +446,19 @@ impl Conversation {
                     self.settings = settings;
                 }
                 if let Some(mut replay) = self.replay.take().filter(|_| replace_history) {
-                    replay.restore_timestamps(&self.transcript);
-                    self.transcript = replay;
-                    self.cache_messages |= !self.transcript.messages.is_empty();
+                    replay.restore_prompt_metadata(&self.transcript);
+                    // Some providers omit image-only prompts or rewrite prompt text on replay.
+                    // Keep the cached transcript if replay would discard a saved attachment.
+                    let restored: std::collections::HashSet<_> = replay.messages.iter()
+                        .flat_map(|message| message.images.iter().map(|image| &image.id))
+                        .collect();
+                    if self.transcript.messages.iter()
+                        .flat_map(|message| &message.images)
+                        .all(|image| restored.contains(&image.id))
+                    {
+                        self.transcript = replay;
+                        self.cache_messages |= !self.transcript.messages.is_empty();
+                    }
                 }
             }
             Event::ReplayStarted => self.replay = Some(Transcript::default()),
@@ -443,7 +476,16 @@ impl Conversation {
                     .duration_since(UNIX_EPOCH)
                     .ok()
                     .map(|time| time.as_secs());
+                message.images = self.pending_prompt_images.iter()
+                    .map(|image| image.stored.clone())
+                    .collect();
                 self.transcript.push(message, false);
+                if !self.pending_prompt_images.is_empty() {
+                    self.transcript.images.insert(
+                        self.transcript.turn,
+                        std::mem::take(&mut self.pending_prompt_images),
+                    );
+                }
                 self.cache_messages = true;
                 self.terminals.clear();
             }
@@ -463,6 +505,7 @@ impl Conversation {
                 auth_required,
             } => {
                 self.replay = None;
+                self.pending_prompt_images.clear();
                 self.busy = false;
                 self.transcript.active = false;
                 self.auth_required = auth_required;
@@ -477,6 +520,7 @@ impl Conversation {
                 self.error = Some(message);
             }
             Event::Disconnected(reason) => {
+                self.pending_prompt_images.clear();
                 self.online = false;
                 self.signing_in = false;
                 self.signing_out = false;
@@ -589,6 +633,92 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submitted_images_follow_their_prompt() {
+        use eframe::egui::{Color32, ColorImage, Context, TextureOptions};
+
+        let mut conversation = Conversation::new(1, "codex".into(), None);
+        let thumbnail = Context::default().load_texture(
+            "test-image",
+            ColorImage::filled([1, 1], Color32::WHITE),
+            TextureOptions::LINEAR,
+        );
+        conversation.pending_prompt_images.push(SentImage {
+            stored: StoredImage {
+                id: "test".into(),
+                label: "Screenshot.png".into(),
+                data: Default::default(),
+            },
+            thumbnail,
+        });
+        conversation.apply(Event::PromptStarted("[Image]".into()));
+        conversation.apply(Event::PromptStarted("Follow-up".into()));
+
+        let transcript = &conversation.transcript;
+        assert_eq!(transcript.images[&transcript.messages[0].turn][0].stored.label, "Screenshot.png");
+        assert!(!transcript.images.contains_key(&transcript.messages[1].turn));
+        assert!(conversation.pending_prompt_images.is_empty());
+    }
+
+    #[test]
+    fn history_replay_preserves_saved_image_references() {
+        for provider_includes_prompt in [true, false] {
+            let mut conversation = Conversation::new(1, "codex".into(), None);
+            conversation.apply(Event::PromptStarted("[Image]".into()));
+            conversation.transcript.messages[0].images.push(StoredImage {
+                id: "123-456-1".into(),
+                label: "Screenshot.png".into(),
+                data: Default::default(),
+            });
+            conversation.apply(Event::ReplayStarted);
+            if provider_includes_prompt {
+                conversation.apply(Event::Update(Update::Message(Message::new(
+                    Role::User,
+                    "[Image]".into(),
+                    None,
+                ))));
+            }
+            conversation.apply(Event::Update(Update::Message(Message::new(
+                Role::Agent,
+                "Replayed reply".into(),
+                None,
+            ))));
+            conversation.apply(Event::Ready {
+                id: "chat".into(),
+                replace_history: true,
+                settings: Vec::new(),
+            });
+
+            let messages = &conversation.transcript.messages;
+            assert_eq!(messages[0].images[0].id, "123-456-1");
+            assert_eq!(messages.len(), if provider_includes_prompt { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn tool_size_tracks_updates_and_evictions() {
+        let mut transcript = Transcript::default();
+        for id in 0..40 {
+            transcript.tool(id.to_string(), serde_json::json!({"output":"a"}));
+            transcript.tool(id.to_string(), serde_json::json!({"output":"longer"}));
+        }
+        assert_eq!(transcript.tools.len(), 32);
+        assert_eq!(
+            transcript.tool_bytes,
+            transcript
+                .tools
+                .iter()
+                .map(|t| t.fields.to_string().len())
+                .sum::<usize>()
+        );
+        transcript.tool(
+            "last".into(),
+            serde_json::json!({"output":"x".repeat(384*1024)}),
+        );
+        assert!(transcript.tools.is_empty());
+        assert_eq!(transcript.tool_bytes, 0);
+    }
 
     #[test]
     fn ordinary_titles_keep_the_full_first_line_and_repair_old_cache_entries() {

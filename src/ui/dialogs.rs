@@ -22,7 +22,10 @@ impl Ide {
         let mut keep = true;
         let mut next = None;
         let history_confirmation = matches!(dialog, Dialog::RemoveHistory { .. });
-        let modal = if history_confirmation {
+        let image_preview = matches!(dialog, Dialog::ImagePreview { .. });
+        let modal = if image_preview {
+            Modal::new(egui::Id::unique("image-preview-dialog"))
+        } else if history_confirmation {
             Modal::new(egui::Id::unique("history-confirmation"))
                 .frame(egui::Frame::popup(&ctx.style_of(ctx.theme())).inner_margin(16))
         } else {
@@ -30,7 +33,12 @@ impl Ide {
         };
         let response = modal.show(ctx, |ui| {
             let viewport_width = ctx.content_rect().width();
-            ui.set_width(if history_confirmation {
+            let preview_height = (ctx.content_rect().height() * 0.9 - 72.0).max(1.0);
+            ui.set_width(if let Dialog::ImagePreview { texture, .. } = &dialog {
+                let size = texture.resolution_vec2();
+                let fitted_width = size.x * (preview_height / size.y).min(2.0);
+                fitted_width.max(420.0).min(viewport_width * 0.9)
+            } else if history_confirmation {
                 360.0_f32.min((viewport_width - 48.0).max(0.0))
             } else {
                 viewport_width.mul_add(0.66, 0.0).clamp(415.0, 875.0)
@@ -241,7 +249,7 @@ impl Ide {
                                 self.open_doc(path.clone(), None)?;
                             }
                             self.tree.invalidate();
-                            self.files = None;
+                            self.invalidate_files();
                             self.selected_path = Some(path);
                             Ok(())
                         })();
@@ -278,6 +286,7 @@ impl Ide {
                         keep = false;
                     }
                 }
+                Dialog::Comparing(_) => {ui.spinner();ui.label("Comparing recovery copy…");}
                 Dialog::Recover => {
                     enum Action { Restore(usize), Compare(usize), Discard(usize) }
                     ui.heading("Recover unsaved work");
@@ -348,22 +357,15 @@ impl Ide {
                     self.refresh_files();
                     let enter = text_field(ui, query, "File name or relative path", focus);
                     let mut chosen = None;
-                    if let (Some(files), Some(workspace)) = (&self.files, &self.workspace) {
-                        let needle = query.to_lowercase();
-                        let mut matches: Vec<_> = files.iter().filter_map(|path| {
-                            let short = path.strip_prefix(&workspace.root).ok()?.to_string_lossy();
-                            let lower = short.to_lowercase();
-                            let position = lower.find(&needle)?;
-                            let prefix = path.file_name().is_some_and(|name| name.to_string_lossy().to_lowercase().starts_with(&needle));
-                            Some((!prefix, position, short, path))
-                        }).collect();
-                        if !needle.is_empty() {
-                            matches.sort_unstable_by(|a,b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
-                        }
-                        if enter { chosen = matches.first().map(|(_, _, _, path)| (*path).clone()); }
+                    if let (Some(files),Some(workspace))=(&mut self.files,&self.workspace){
+                        files.rank(query);
+                        let matches=files.matches();
+                        if enter {chosen=matches.first().map(|i|files.paths[*i].clone());}
                         if matches.is_empty() { ui.weak("No matching files"); }
                         ScrollArea::vertical().max_height(320.0).show_rows(ui, 24.0, matches.len(), |ui, range| {
-                            for (_, _, label, path) in &matches[range] {
+                            for i in &matches[range] {
+                                let path=&files.paths[*i];
+                                let label=path.strip_prefix(&workspace.root).unwrap_or(path).to_string_lossy();
                                 if ui.add(Button::new(label.as_ref()).frame(false).truncate()).clicked() {
                                     chosen = Some((*path).clone());
                                 }
@@ -377,7 +379,7 @@ impl Ide {
                     }
                 }
                 Dialog::Search { query, regex } => {
-                    ui.heading("Search Workspace");
+                    ui.heading("Search Workspace"); ui.weak("Searches files up to 1 MiB");
                     let response = ui.add(TextEdit::singleline(query).desired_width(f32::INFINITY).hint_text("Search file contents"));
                     if focus { response.request_focus(); }
                     if ui.checkbox(regex, "Regular expression").on_hover_cursor(CursorIcon::PointingHand).changed() || response.changed() {
@@ -483,6 +485,9 @@ impl Ide {
                         keep = result.is_err();
                         self.report(result);
                     }
+                }
+                Dialog::ImagePreview { label, texture, zoom } => {
+                    keep = !image_preview_contents(ui, label, texture, zoom, preview_height).clicked();
                 }
                 Dialog::Link(url) => {
                     ui.heading("Open external link?");
@@ -631,11 +636,11 @@ impl Ide {
                     }
                 }
             }
-            if keep && !history_confirmation {
+            if keep && !history_confirmation && !image_preview {
                 ui.separator();
                 let close = match dialog {
                     Dialog::AgentUpdates => "Later",
-                    Dialog::RecoveryDiff { .. } => "Back to recovery",
+                    Dialog::Comparing(_) | Dialog::RecoveryDiff { .. } => "Back to recovery",
                     _ => "Close",
                 };
                 if ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| ui.button(close)).inner.clicked() {
@@ -654,7 +659,7 @@ impl Ide {
             }
             if let Some(next) = next {
                 self.show_dialog(next);
-            } else if matches!(dialog, Dialog::RecoveryDiff { .. }) {
+            } else if matches!(dialog, Dialog::Comparing(_) | Dialog::RecoveryDiff { .. }) {
                 self.show_dialog(Dialog::Recover);
             }
         }
@@ -991,4 +996,194 @@ pub fn parse_link(url: &str, root: &std::path::Path) -> Option<(PathBuf, Option<
     }
     let path = root.join(crate::git::path_bytes(&result));
     Some((path, line))
+}
+
+fn image_preview_contents(
+    ui: &mut Ui,
+    label: &str,
+    texture: &egui::TextureHandle,
+    zoom: &mut f32,
+    preview_height: f32,
+) -> egui::Response {
+    let viewport = egui::vec2(ui.available_width(), preview_height);
+    let header = egui::vec2(viewport.x, ui.spacing().interact_size.y);
+    // Reserve one row so the centered controls cannot consume the modal's height.
+    let close = ui
+        .allocate_ui_with_layout(header, egui::Layout::right_to_left(Align::Center), |ui| {
+            let close = ui.button("×").on_hover_text("Close preview");
+            let title = egui::vec2(ui.available_width(), header.y);
+            ui.allocate_ui_with_layout(title, egui::Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(label).heading()).truncate())
+                    .on_hover_text(label);
+            });
+            close
+        })
+        .inner;
+
+    let size = texture.resolution_vec2();
+    let fit = (viewport.x / size.x).min(viewport.y / size.y).min(2.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(*zoom > 1.0, Button::new("−"))
+            .on_hover_text("Zoom out")
+            .clicked()
+        {
+            *zoom = (*zoom / 1.25).max(1.0);
+        }
+        if ui
+            .add_enabled(*zoom < 4.0, Button::new("+"))
+            .on_hover_text("Zoom in")
+            .clicked()
+        {
+            *zoom = (*zoom * 1.25).min(4.0);
+        }
+        if ui.add_enabled(*zoom != 1.0, Button::new("Fit")).clicked() {
+            *zoom = 1.0;
+        }
+        ui.label(format!("{:.0}%", *zoom * 100.0))
+            .on_hover_text("Zoom relative to fit");
+    });
+    ScrollArea::both()
+        .id_salt("image-preview")
+        .scroll_source(
+            egui::scroll_area::ScrollSource::DRAG | egui::scroll_area::ScrollSource::SCROLL_BAR,
+        )
+        .max_width(viewport.x)
+        .max_height(viewport.y)
+        .min_scrolled_height(viewport.y)
+        .show(ui, |ui| {
+            if ui.rect_contains_pointer(ui.clip_rect()) {
+                let scroll_speed = ui
+                    .ctx()
+                    .options(|options| options.input_options.scroll_zoom_speed);
+                let zoom_delta = ui.input_mut(|input| {
+                    let wheel_delta = std::mem::take(&mut input.smooth_scroll_delta.y);
+                    input.zoom_delta() * (wheel_delta * scroll_speed).exp()
+                });
+                let new_zoom = (*zoom * zoom_delta).clamp(1.0, 4.0);
+                if new_zoom != *zoom {
+                    *zoom = new_zoom;
+                    ui.ctx().request_repaint();
+                }
+            }
+            let display_size = size * (fit * *zoom);
+            ui.horizontal(|ui| {
+                ui.add_space(((viewport.x - display_size.x) * 0.5).max(0.0));
+                ui.image((texture.id(), display_size));
+            });
+        });
+    close
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_zooms_image_preview_without_modifiers() {
+        let ctx = egui::Context::default();
+        let image = ctx.load_texture(
+            "preview test",
+            egui::ColorImage::filled([400, 300], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let mut zoom = 1.0;
+        let mut render = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(400.0);
+                    image_preview_contents(ui, "Clipboard.png", &image, &mut zoom, 300.0);
+                },
+            );
+            output.textures_delta.clear();
+            zoom
+        };
+        let wheel = |y| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        render(Vec::new());
+        let zoomed = render(vec![
+            egui::Event::PointerMoved(egui::pos2(120.0, 120.0)),
+            wheel(100.0),
+        ]);
+        assert!(zoomed > 1.0);
+        let reduced = render(vec![wheel(-200.0)]);
+        assert!(reduced < zoomed);
+        let outside = render(vec![
+            egui::Event::PointerMoved(egui::pos2(120.0, 10.0)),
+            wheel(100.0),
+        ]);
+        assert_eq!(outside, reduced);
+    }
+
+    #[test]
+    fn image_preview_keeps_header_and_image_on_screen() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2560.0, 1349.0));
+        let image = ctx.load_texture(
+            "preview test",
+            egui::ColorImage::filled([1200, 632], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+
+        for mut zoom in [1.0, 4.0] {
+            let mut modal_rect = egui::Rect::NOTHING;
+            let mut close_rect = egui::Rect::NOTHING;
+            for frame in 0..3 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |_| {
+                        let preview =
+                            Modal::new(egui::Id::unique("preview layout test")).show(&ctx, |ui| {
+                                ui.set_width(screen.width() * 0.9);
+                                image_preview_contents(
+                                    ui,
+                                    "Clipboard.png",
+                                    &image,
+                                    &mut zoom,
+                                    screen.height() * 0.9 - 72.0,
+                                )
+                            });
+                        modal_rect = preview.response.rect;
+                        close_rect = preview.inner.rect;
+                    },
+                );
+                output.textures_delta.clear();
+                if frame != 2 {
+                    continue;
+                }
+                assert!(screen.contains_rect(modal_rect), "{modal_rect:?}");
+                assert!(close_rect.top() - modal_rect.top() < 24.0);
+                assert!(modal_rect.right() - close_rect.right() < 24.0);
+
+                let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+                let visible = primitives
+                    .iter()
+                    .find_map(|item| match &item.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == image.id() => {
+                            Some(mesh.calc_bounds().intersect(item.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .expect("preview image should be painted");
+                assert!(visible.top() > close_rect.bottom());
+                assert!(
+                    visible.height() > screen.height() * 0.75,
+                    "zoom {zoom}: {visible:?} in {modal_rect:?}"
+                );
+            }
+        }
+    }
 }

@@ -1,5 +1,7 @@
 mod easter_egg;
+mod files;
 mod history;
+mod images;
 mod recovery;
 
 use crate::{
@@ -11,10 +13,10 @@ use crate::{
         commands::{
             AvailableCommands, editor_command, model_setting, resolve_editor_command, split_command,
         },
-        events::{AuthTerminal, Event, HistoryItem, Question, Update},
+        events::{AuthTerminal, Event, HistoryItem, Question, StoredImage, Update},
         install,
         manager::AgentManager,
-        session::{Conversation, Draft},
+        session::{Conversation, Draft, SentImage},
     },
     config::{self, Config, Locations, Preferences, WorkspaceState},
     diagnostics,
@@ -48,9 +50,13 @@ type Watch = (notify::RecommendedWatcher, Arc<AtomicBool>);
 type BufferChange = (PathBuf, u64, Result<Option<String>>);
 
 pub enum Task {
-    Watch(Result<Watch>),
+    Watch(Result<crate::workspace::WorkspaceWatch>),
     Refresh(Vec<BufferChange>),
     Recovery(Result<()>),
+    Replaced(Result<Option<Box<files::Replacement>>>),
+    Saved(Result<Vec<(crate::editor::Save, Result<()>)>>),
+    Deleted(PathBuf, Result<()>),
+    Compared(u64, Result<(String, git::Diff)>),
     Git(Result<git::Status>),
     GitCommand(Result<String>),
     GitDiff(u64, Result<git::FileDiff>),
@@ -62,10 +68,10 @@ pub enum Task {
         files: Vec<FileChange>,
     },
     EditorMarks(u64, Arc<git::EditorBaseline>, Vec<git::ChangeMark>),
-    Files(Vec<PathBuf>),
+    Files(search::FileIndex),
     Search(u64, Result<Vec<search::Hit>>),
     Folder(Option<PathBuf>),
-    Image(u64, Result<Option<Attachment>>),
+    Image(Option<u64>, u64, Result<Option<images::Prepared>>),
     Metrics(diagnostics::Metrics),
     AgentChange(Result<()>),
     AgentUpdates(Vec<install::Release>),
@@ -74,6 +80,11 @@ pub enum Task {
 }
 
 pub enum Dialog {
+    ImagePreview {
+        label: String,
+        texture: egui::TextureHandle,
+        zoom: f32,
+    },
     Switch(PathBuf),
     Trust,
     Agents,
@@ -97,6 +108,7 @@ pub enum Dialog {
         name: String,
     },
     Quit,
+    Comparing(u64),
     Quick {
         query: String,
     },
@@ -242,6 +254,8 @@ pub struct Ide {
     pub focus_terminal: bool,
     pub git: git::Status,
     pub git_running: bool,
+    pub(crate) saving: std::collections::HashSet<PathBuf>,
+    deleting: Option<PathBuf>,
     pub editor_changes: Option<EditorChanges>,
     pub commit: String,
     pub agent: String,
@@ -255,7 +269,7 @@ pub struct Ide {
     pub status: String,
     pub detail: Option<String>,
     pub find: Option<(String, String)>,
-    pub files: Option<Vec<PathBuf>>,
+    pub files: Option<search::FileIndex>,
     pub hits: Vec<search::Hit>,
     pub searching: bool,
     pub diagnostics: bool,
@@ -281,7 +295,7 @@ pub struct Ide {
     search_id: u64,
     work_abort: CancellationToken,
     stop_search: CancellationToken,
-    watcher: Option<Watch>,
+    watcher: Option<crate::workspace::WorkspaceWatch>,
     git_due: Option<Instant>,
     pending_refresh: bool,
     refresh_running: bool,
@@ -296,7 +310,8 @@ pub struct Ide {
     recovery_busy: bool,
     metrics_running: bool,
     auth_reconnect: Vec<(u64, Instant)>,
-    last_files: Option<Instant>,
+    file_scan: Option<CancellationToken>,
+    refresh_paths: std::collections::HashSet<PathBuf>,
     pub close_ok: bool,
 }
 
@@ -341,6 +356,8 @@ impl Ide {
             focus_terminal: false,
             git: git::Status::default(),
             git_running: false,
+            saving: Default::default(),
+            deleting: None,
             commit: String::new(),
             agent: "codex".into(),
             conversations: Vec::new(),
@@ -395,7 +412,8 @@ impl Ide {
             recovery_busy: false,
             metrics_running: false,
             auth_reconnect: Vec::new(),
-            last_files: None,
+            file_scan: None,
+            refresh_paths: Default::default(),
             close_ok: false,
         };
         this.style();
@@ -511,7 +529,7 @@ impl Ide {
     }
 
     pub(crate) fn has_active_work(&self) -> bool {
-        self.git_running || self.conversations.iter().any(|thread| thread.busy)
+        self.file_busy() || self.git_running || self.conversations.iter().any(|thread| thread.busy)
     }
 
     pub fn trusted(&self) -> bool {
@@ -579,6 +597,7 @@ impl Ide {
             !self.git_running,
             "Wait for the Git operation to finish before switching workspaces"
         );
+        anyhow::ensure!(!self.file_busy(), "Wait for the file operation to finish");
         self.flush_recovery()?;
         if self.workspace.is_some() {
             self.cache_open_conversations();
@@ -615,8 +634,9 @@ impl Ide {
         self.pending_refresh = false;
         self.tree = FileTree::default();
         self.selected_path = None;
-        self.files = None;
-        self.last_files = None;
+        self.invalidate_files();
+        self.file_scan = None;
+        self.refresh_paths.clear();
         self.find = None;
         self.hits.clear();
         self.searching = false;
@@ -783,6 +803,10 @@ impl Ide {
     }
 
     pub fn close_file(&mut self, index: usize, discard: bool) {
+        if self.saving.contains(&self.docs[index].path) {
+            self.fail("Wait for the file to finish saving");
+            return;
+        }
         if self.docs.get(index).is_some_and(Document::dirty) && !discard {
             self.show_dialog(Dialog::CloseFile(index));
             return;
@@ -812,36 +836,9 @@ impl Ide {
         self.schedule_save();
     }
 
-    pub fn save_file(&mut self, all: bool) {
-        let Some(workspace) = self.workspace.clone() else {
-            return;
-        };
-        let mut failures = Vec::new();
-        let mut saved = 0;
-        for (index, doc) in self.docs.iter_mut().enumerate() {
-            if (all || self.selected == Some(index)) && doc.dirty() {
-                match doc.save(&workspace, false) {
-                    Ok(()) => {
-                        saved += 1;
-                        if let Some(journal) = &mut self.recovery
-                            && let Err(error) = journal.clear(&doc.path)
-                        {
-                            failures.push(format!("{} · {error}", label(&doc.path)));
-                        }
-                    }
-                    Err(error) => failures.push(format!("{} · {error}", label(&doc.path))),
-                }
-            }
-        }
-        if !failures.is_empty() {
-            self.fail(failures.join("\n"));
-        } else if saved > 0 {
-            self.status = format!("Saved {saved} file{}", if saved == 1 { "" } else { "s" });
-        }
-    }
-
     pub fn file_action(&mut self, path: &Path, to: Option<&Path>) -> Result<()> {
         let workspace = self.workspace()?.clone();
+        anyhow::ensure!(!self.file_busy(), "Wait for the file operation to finish");
         workspace.relative(path)?;
         if path == workspace.root {
             bail!("Choose an item inside the workspace");
@@ -868,22 +865,32 @@ impl Ide {
                 self.selected_path = Some(to.into());
             }
             None => {
-                if path.is_dir() {
-                    workspace.directory(path)?;
-                    std::fs::remove_dir_all(path)?;
-                } else {
-                    workspace.remove_file(path)?;
-                }
-                for index in (0..self.docs.len()).rev() {
-                    if self.docs[index].path.starts_with(path) {
-                        self.close_file(index, true);
-                    }
-                }
-                self.selected_path = None;
+                let path = path.to_owned();
+                self.deleting = Some(path.clone());
+                self.job(
+                    async move {
+                        let target = path.clone();
+                        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+                            if target.is_dir() {
+                                workspace.directory(&target)?;
+                                std::fs::remove_dir_all(&target)?;
+                            } else {
+                                workspace.remove_file(&target)?;
+                            }
+                            Ok(())
+                        })
+                        .await
+                        .map_err(Into::into)
+                        .and_then(|r| r);
+                        Task::Deleted(path, result)
+                    },
+                    false,
+                );
+                return Ok(());
             }
         }
         self.tree.invalidate();
-        self.files = None;
+        self.invalidate_files();
         self.bump_git();
         Ok(())
     }
@@ -900,24 +907,27 @@ impl Ide {
         });
     }
 
+    pub(crate) fn invalidate_files(&mut self) {
+        self.files = None;
+        if let Some(scan) = &self.file_scan {
+            scan.cancel();
+        }
+    }
+
     pub fn refresh_files(&mut self) {
         let Some(workspace) = &self.workspace else {
             return;
         };
-        if self.files.is_some()
-            || self
-                .last_files
-                .is_some_and(|last| last.elapsed() < Duration::from_millis(350))
-        {
+        if self.files.is_some() || self.file_scan.is_some() {
             return;
         }
-        self.last_files = Some(Instant::now());
         let root = workspace.root.clone();
-        let abort = self.work_abort.clone();
+        let abort = self.work_abort.child_token();
+        self.file_scan = Some(abort.clone());
         self.job(
             async move {
                 Task::Files(
-                    tokio::task::spawn_blocking(move || search::files(&root, &abort))
+                    tokio::task::spawn_blocking(move || search::FileIndex::build(&root, &abort))
                         .await
                         .unwrap_or_default(),
                 )
@@ -1314,7 +1324,11 @@ impl Ide {
     }
 
     pub fn send_new_conversation(&mut self) -> Result<()> {
-        validate_prompt(&self.new_draft.prompt)?;
+        anyhow::ensure!(
+            self.new_draft.pending_images == 0,
+            "Wait for the image to finish processing"
+        );
+        validate_draft(&self.new_draft)?;
         self.open_conversation(None, true)
     }
 
@@ -1341,6 +1355,7 @@ impl Ide {
         }
         let key = self.sequence();
         let mut conversation = Conversation::new(key, profile.clone(), entry.as_ref());
+        self.restore_chat_images(&mut conversation);
         if entry.is_none() {
             conversation.draft.ide_context = self.new_draft.ide_context;
             if profile == "codex"
@@ -1727,51 +1742,6 @@ impl Ide {
         Ok(())
     }
 
-    pub fn choose_image(&self, key: u64) {
-        self.job(
-            async move {
-                let Some(file) = rfd::AsyncFileDialog::new()
-                    .set_title("Attach image")
-                    .add_filter("PNG or JPEG", &["png", "jpg", "jpeg"])
-                    .pick_file()
-                    .await
-                else {
-                    return Task::Image(key, Ok(None));
-                };
-                let path = file.path().to_owned();
-                let data = tokio::task::spawn_blocking(move || -> Result<_> {
-                    let bytes = config::read_bytes(&path, 2 * 1024 * 1024)?;
-                    let (mime, format) = match image::guess_format(&bytes)? {
-                        image::ImageFormat::Png => ("image/png", image::ImageFormat::Png),
-                        image::ImageFormat::Jpeg => ("image/jpeg", image::ImageFormat::Jpeg),
-                        _ => bail!("Select a PNG or JPEG image"),
-                    };
-                    let mut reader =
-                        image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
-                    let mut limits = image::Limits::default();
-                    limits.max_image_width = Some(4096);
-                    limits.max_image_height = Some(4096);
-                    limits.max_alloc = Some(36 * 1024 * 1024);
-                    reader.limits(limits);
-                    let (width, height) = reader.into_dimensions()?;
-                    if width > 4096 || height > 4096 {
-                        bail!("Image exceeds 4096 pixels on one axis");
-                    }
-                    Ok(Some(Attachment::Image {
-                        label: label(&path),
-                        mime: mime.into(),
-                        data: bytes,
-                    }))
-                })
-                .await
-                .map_err(Into::into)
-                .and_then(|result| result);
-                Task::Image(key, data)
-            },
-            false,
-        );
-    }
-
     pub fn draft_mut(&mut self, key: Option<u64>) -> Result<&mut Draft> {
         match key {
             Some(key) => {
@@ -1878,13 +1848,36 @@ impl Ide {
             }
         }
         let thread = &self.conversations[index];
-        validate_prompt(&thread.draft.prompt)?;
+        anyhow::ensure!(
+            thread.draft.pending_images == 0,
+            "Wait for the image to finish processing"
+        );
+        validate_draft(&thread.draft)?;
         let sends_attachments = !thread.native_codex
             || slash_command(&thread.draft.prompt).is_none_or(|(command, argument)| {
                 command == "init"
                     || (command == "plan"
                         && !matches!(argument.to_ascii_lowercase().as_str(), "" | "on" | "off"))
             });
+        if sends_attachments && !thread.native_codex {
+            let bytes: usize = thread
+                .draft
+                .attachments
+                .iter()
+                .map(|a| match a {
+                    Attachment::Image { data, .. } => data.len(),
+                    _ => 0,
+                })
+                .sum();
+            anyhow::ensure!(
+                bytes == 0 || thread.capabilities.as_ref().is_some_and(|caps| caps.image),
+                "This agent does not accept images"
+            );
+            anyhow::ensure!(
+                bytes <= 2 * 1024 * 1024,
+                "ACP image attachments must total at most 2 MiB"
+            );
+        }
         let mut attachments = if sends_attachments {
             thread.draft.attachments.clone()
         } else {
@@ -1906,7 +1899,27 @@ impl Ide {
         let thread = &mut self.conversations[index];
         thread.draft.prompt.clear();
         if sends_attachments {
-            thread.draft.attachments.clear();
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            thread.pending_prompt_images = thread
+                .draft
+                .attachments
+                .drain(..)
+                .zip(thread.draft.previews.drain(..))
+                .filter_map(|(attachment, (serial, thumbnail))| match attachment {
+                    Attachment::Image { label, data, .. } => Some(SentImage {
+                        stored: StoredImage {
+                            id: format!("{timestamp}-{}-{serial}", std::process::id()),
+                            label,
+                            data: data.into(),
+                        },
+                        thumbnail,
+                    }),
+                    Attachment::Text { .. } => None,
+                })
+                .collect();
         }
         thread.busy = true;
         thread.error = None;
@@ -2530,6 +2543,47 @@ impl Ide {
                     }
                 }
             }
+            Task::Replaced(result) => {
+                let result = self.finish_replace(result);
+                self.report(result);
+            }
+            Task::Saved(result) => self.finish_saves(result),
+            Task::Deleted(path, result) => {
+                self.deleting = None;
+                if result.is_ok() {
+                    for index in (0..self.docs.len()).rev() {
+                        let doc = &self.docs[index];
+                        if doc.path.starts_with(&path) && !doc.dirty() {
+                            self.close_file(index, true);
+                        }
+                    }
+                    if self
+                        .selected_path
+                        .as_ref()
+                        .is_some_and(|p| p.starts_with(&path))
+                    {
+                        self.selected_path = None;
+                    }
+                }
+                self.report(result);
+                self.tree.invalidate();
+                self.invalidate_files();
+                self.bump_git();
+                self.pending_refresh = true;
+            }
+            Task::Compared(id, result) => {
+                if matches!(self.dialog, Some(Dialog::Comparing(current)) if current == id) {
+                    match result {
+                        Ok((title, lines)) => {
+                            self.show_dialog(Dialog::RecoveryDiff { title, lines })
+                        }
+                        Err(error) => {
+                            self.fail(error);
+                            self.show_dialog(Dialog::Recover);
+                        }
+                    }
+                }
+            }
             Task::Watch(Ok(watch)) => self.watcher = Some(watch),
             Task::Watch(Err(error)) => self.fail(error),
             Task::Recovery(result) => self.finish_recovery(result),
@@ -2537,6 +2591,9 @@ impl Ide {
                 self.refresh_running = false;
                 for (path, revision, disk) in files {
                     if let Some(doc) = self.docs.iter_mut().find(|doc| doc.path == path) {
+                        if self.saving.contains(&path) {
+                            continue;
+                        }
                         if doc.revision == revision {
                             let old_id = doc.widget_id();
                             doc.refresh(disk);
@@ -2546,7 +2603,7 @@ impl Ide {
                                 });
                             }
                         } else {
-                            self.pending_refresh = true;
+                            self.refresh_paths.insert(path);
                         }
                     }
                 }
@@ -2627,7 +2684,15 @@ impl Ide {
                     }
                 }
             }
-            Task::Files(files) => self.files = Some(files),
+            Task::Files(files) => {
+                if self
+                    .file_scan
+                    .take()
+                    .is_some_and(|scan| !scan.is_cancelled())
+                {
+                    self.files = Some(files);
+                }
+            }
             Task::Search(id, result) => {
                 if id == self.search_id {
                     self.searching = false;
@@ -2649,16 +2714,10 @@ impl Ide {
                     }
                 }
             }
-            Task::Image(key, result) => match result {
-                Ok(Some(image)) => {
-                    if let Some(index) = self.thread_index(key) {
-                        let result = add_attachment(&mut self.conversations[index].draft, image);
-                        self.report(result);
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => self.fail(error),
-            },
+            Task::Image(key, serial, result) => {
+                let result = self.finish_image(key, serial, result);
+                self.report(result);
+            }
             Task::Metrics(metrics) => {
                 self.metrics_running = false;
                 let now = Instant::now();
@@ -2780,26 +2839,33 @@ impl Ide {
                 }
             }
         }
-        if self
-            .watcher
-            .as_ref()
-            .is_some_and(|(_, changed)| changed.swap(false, Ordering::AcqRel))
-        {
-            self.tree.schedule_refresh(Instant::now());
-            self.files = None;
-            self.pending_refresh = true;
-            self.bump_git();
+        if let Some((_, changes)) = &self.watcher {
+            let batch = std::mem::take(&mut *changes.lock().unwrap());
+            if batch.listing {
+                self.tree.schedule_refresh(Instant::now());
+                self.invalidate_files();
+            }
+            if batch.all || !batch.paths.is_empty() {
+                self.bump_git();
+                for doc in &self.docs {
+                    if batch.all || doc.path.ancestors().any(|path| batch.paths.contains(path)) {
+                        self.refresh_paths.insert(doc.path.clone());
+                    }
+                }
+            }
         }
         let now = Instant::now();
-        if self.pending_refresh
+        if (self.pending_refresh || !self.refresh_paths.is_empty())
             && !self.refresh_running
             && let Some(workspace) = self.workspace.clone()
         {
-            self.pending_refresh = false;
+            let all = std::mem::take(&mut self.pending_refresh);
+            let changed = std::mem::take(&mut self.refresh_paths);
             self.refresh_running = true;
             let paths: Vec<_> = self
                 .docs
                 .iter()
+                .filter(|doc| all || changed.contains(&doc.path))
                 .map(|doc| (doc.path.clone(), doc.revision))
                 .collect();
             self.job(
@@ -2893,6 +2959,13 @@ impl Ide {
     }
 }
 
+fn validate_draft(draft: &Draft) -> Result<()> {
+    if draft.prompt.trim().is_empty() && !draft.previews.is_empty() {
+        return Ok(());
+    }
+    validate_prompt(&draft.prompt)
+}
+
 fn validate_prompt(prompt: &str) -> Result<()> {
     if prompt.trim().is_empty() {
         bail!("Enter a prompt");
@@ -2904,16 +2977,8 @@ fn validate_prompt(prompt: &str) -> Result<()> {
 }
 
 fn add_attachment(draft: &mut Draft, attachment: Attachment) -> Result<()> {
-    if draft.attachments.len() >= 5 {
+    if draft.attachments.len() + draft.pending_images >= 5 {
         bail!("Attach up to five items per prompt");
-    }
-    if matches!(&attachment, Attachment::Image { .. })
-        && draft
-            .attachments
-            .iter()
-            .any(|item| matches!(item, Attachment::Image { .. }))
-    {
-        bail!("Attach one image per prompt");
     }
     draft.attachments.push(attachment);
     Ok(())

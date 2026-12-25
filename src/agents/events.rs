@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     path::PathBuf,
+    sync::Arc,
 };
 use tokio::sync::oneshot;
 
@@ -33,6 +34,14 @@ impl MessagePhase {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StoredImage {
+    pub id: String,
+    pub label: String,
+    #[serde(skip)]
+    pub data: Arc<[u8]>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Message {
     pub role: Role,
     pub text: String,
@@ -44,6 +53,8 @@ pub struct Message {
     pub sent_at: Option<u64>,
     #[serde(default)]
     pub turn: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<StoredImage>,
 }
 
 impl Message {
@@ -55,6 +66,7 @@ impl Message {
             phase: MessagePhase::Unknown,
             sent_at: None,
             turn: 0,
+            images: Vec::new(),
         }
     }
 

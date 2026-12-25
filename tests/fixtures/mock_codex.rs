@@ -221,6 +221,13 @@ pub fn run() {
                 }
             }
             Some("turn/start") if draft_mode == "conversation" => {
+                assert_eq!(params["input"][0]["text"], "Check the first turn settings");
+                assert_eq!(params["input"][1]["type"], "localImage");
+                let image = image::open(params["input"][1]["path"].as_str().unwrap())
+                    .unwrap()
+                    .into_rgba8();
+                assert_eq!(image.dimensions(), (2, 1));
+                assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 255]);
                 assert_eq!(params["threadId"], thread);
                 assert_eq!(params["model"], "fixture-alternate");
                 assert_eq!(params["effort"], "medium");

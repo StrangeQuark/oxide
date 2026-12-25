@@ -12,7 +12,7 @@ use std::{
 use tokio::{runtime::Handle, sync::watch};
 use tree_sitter::{InputEdit, Point, QueryCursor, StreamingIterator, Tree};
 
-pub(crate) const FILE_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) use crate::workspace::EDIT_LIMIT as FILE_LIMIT;
 const FULL_SYNTAX_LIMIT: usize = 768 * 1024;
 const UNDO_LIMIT: usize = 64;
 const CONTEXT_BYTES: usize = 8 * 1024;
@@ -30,6 +30,7 @@ pub(crate) struct LargeDocument {
     pub rope: Rope,
     saved: Rope,
     pub anchor: usize,
+    pub input_rejected: bool,
     pub caret: usize,
     pub columns: usize,
     pub reveal: bool,
@@ -56,6 +57,7 @@ impl LargeDocument {
             saved: rope.clone(),
             rope,
             anchor: 0,
+            input_rejected: false,
             caret: 0,
             columns,
             reveal: false,
@@ -90,9 +92,23 @@ impl LargeDocument {
         self.saved == text
     }
 
-    pub fn mark_saved(&mut self) {
-        self.saved = self.rope.clone();
-        self.saved_state = self.state;
+    pub fn state_id(&self) -> u64 {
+        self.state
+    }
+    pub fn mark_saved(&mut self, text: Rope, state: Option<u64>) {
+        self.saved = text;
+        // The editor may have switched to Ropey after the save started.
+        self.saved_state = state.unwrap_or_else(|| {
+            if self.saved == self.rope {
+                self.state
+            } else {
+                self.undo
+                    .iter()
+                    .rev()
+                    .find(|snap| snap.rope == self.saved)
+                    .map_or(u64::MAX, |snap| snap.state)
+            }
+        });
     }
 
     pub(super) fn saved_buffer(&self) -> Rope {
@@ -157,14 +173,36 @@ impl LargeDocument {
         self.preferred_column = None;
     }
 
+    fn begin_edit(&mut self, cost: usize) {
+        self.undo.push_back(self.snapshot(cost));
+        let mut history_bytes: usize = self.undo.iter().map(|snapshot| snapshot.cost).sum();
+        while self.undo.len() > 1 && (self.undo.len() > UNDO_LIMIT || history_bytes > FILE_LIMIT) {
+            history_bytes -= self.undo.pop_front().unwrap().cost;
+        }
+        self.redo.clear();
+    }
+
+    pub fn apply_replacement(&mut self, replacement: Self) {
+        self.begin_edit(self.rope.len_bytes() + replacement.rope.len_bytes());
+        self.rope = replacement.rope;
+        self.columns = replacement.columns;
+        self.lf_rows &= replacement.lf_rows;
+        self.serial = self.serial.wrapping_add(1);
+        self.state = self.serial;
+        self.anchor = self.rope.len_chars();
+        self.caret = self.anchor;
+        self.record(None);
+    }
+
     pub fn replace(&mut self, range: Range<usize>, text: &str) -> bool {
         let start_byte = self.rope.char_to_byte(range.start);
         let old_end_byte = self.rope.char_to_byte(range.end);
         let removed = old_end_byte - start_byte;
-        if text.contains('\0')
-            || self.rope.len_bytes() - removed + text.len() > FILE_LIMIT
-            || self.rope.slice(range.clone()) == text
-        {
+        if text.contains('\0') || self.rope.len_bytes() - removed + text.len() > FILE_LIMIT {
+            self.input_rejected = true;
+            return false;
+        }
+        if self.rope.slice(range.clone()) == text {
             return false;
         }
 
@@ -185,13 +223,7 @@ impl LargeDocument {
             None => Point::new(row, start_position.column + text.len()),
         };
 
-        self.undo.push_back(self.snapshot(removed + text.len()));
-        let mut history_bytes: usize = self.undo.iter().map(|snapshot| snapshot.cost).sum();
-        while self.undo.len() > 1 && (self.undo.len() > UNDO_LIMIT || history_bytes > FILE_LIMIT) {
-            history_bytes -= self.undo.pop_front().unwrap().cost;
-        }
-        self.redo.clear();
-
+        self.begin_edit(removed + text.len());
         let start = range.start;
         self.rope.remove(range);
         self.rope.insert(start, text);

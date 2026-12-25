@@ -1073,7 +1073,10 @@ async fn prompt(
     attachments: Vec<Attachment>,
     commands: &mut mpsc::Receiver<Command>,
 ) -> acp::Result<()> {
-    let mut content = vec![ContentBlock::Text(TextContent::new(text.clone()))];
+    let mut content = Vec::new();
+    if !text.is_empty() {
+        content.push(ContentBlock::Text(TextContent::new(text.clone())));
+    }
     for item in attachments {
         match item {
             Attachment::Text { label, path, text } if caps.embedded_context && path.is_some() => {
@@ -1100,7 +1103,12 @@ async fn prompt(
     }
     let turn = shared.life.child_token();
     *shared.turn.lock().unwrap() = Some(turn.clone());
-    shared.events.send(Event::PromptStarted(text)).await;
+    let display = if text.is_empty() {
+        "[Image]".into()
+    } else {
+        text
+    };
+    shared.events.send(Event::PromptStarted(display)).await;
     let response = cx
         .send_request(PromptRequest::new(session.clone(), content))
         .block_task();

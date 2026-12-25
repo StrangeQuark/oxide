@@ -3,7 +3,7 @@ use crate::{
     app::{Dialog, Ide},
     editor::{Conflict, Syntax, label},
     git::{self, Operation},
-    workspace::{EDIT_LIMIT, TreeRow},
+    workspace::TreeRow,
 };
 use eframe::egui::{
     self, Align, Align2, Button, Color32, CursorIcon, FontId, Frame, Layout, Margin, RichText,
@@ -40,7 +40,7 @@ impl Ide {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if button(ui, "Refresh", "Refresh explorer").clicked() {
                     self.tree.invalidate();
-                    self.files = None;
+                    self.invalidate_files();
                 }
                 if button(ui, "+", "New file or folder").clicked() {
                     self.show_dialog(Dialog::New {
@@ -393,6 +393,9 @@ impl Ide {
             return;
         };
         let doc = &mut self.docs[index];
+        let saving = self.saving.contains(&doc.path);
+        let mut overwrite = false;
+        let mut replace_large = None;
         let revision_at_start = doc.revision;
         let mut clear_recovery = false;
         let mut save_copy = None;
@@ -409,14 +412,14 @@ impl Ide {
             ui.label(RichText::new(file.display().to_string()).size(12.0).weak());
         });
         ui.separator();
-        if let Some(conflict) = &doc.conflict {
+        if !saving && let Some(conflict) = &doc.conflict {
             let desc = match conflict {
                 Conflict::Changed(_) => "Disk version changed",
                 Conflict::Missing => "File was removed on disk",
                 Conflict::Unreadable(error) => error,
             };
             let mut reload = None;
-            let mut overwrite = false;
+
             Frame::NONE
                 .fill(ui.visuals().faint_bg_color)
                 .inner_margin(Margin::symmetric(9, 6))
@@ -458,10 +461,6 @@ impl Ide {
                 doc.set_dirty(&workspace);
                 clear_recovery = true;
             }
-            if overwrite {
-                result = doc.save(&workspace, true);
-                clear_recovery = result.is_ok();
-            }
         }
         if let Some((query, replace)) = &mut self.find {
             let mut reset = false;
@@ -500,8 +499,24 @@ impl Ide {
                             doc.find_next(query);
                         }
                         if ui.button("Replace All").clicked() && !query.is_empty() {
-                            let _guard = workspace.dirty.lock().unwrap();
-                            changed |= doc.replace_all(query, replace);
+                            if let Some(large) = &doc.large {
+                                replace_large = Some((
+                                    doc.path.clone(),
+                                    large.rope.clone(),
+                                    query.clone(),
+                                    replace.clone(),
+                                ));
+                            } else {
+                                match crate::editor::replace_all(&doc.text, query, replace) {
+                                    Ok(Some(text)) => {
+                                        workspace.dirty.lock().unwrap().insert(doc.path.clone());
+                                        doc.text = text;
+                                        changed = true;
+                                    }
+                                    Ok(None) => self.status = "No replacements made".into(),
+                                    Err(error) => result = Err(error),
+                                }
+                            }
                         }
                         if button(ui, "×", "Close find and replace").clicked() {
                             reset = true;
@@ -509,7 +524,9 @@ impl Ide {
                     });
                 });
             if changed {
-                doc.set_dirty(&workspace);
+                if !saving {
+                    doc.set_dirty(&workspace);
+                }
                 doc.revision = doc.revision.wrapping_add(1);
                 ui.ctx().request_repaint();
             }
@@ -518,6 +535,29 @@ impl Ide {
             }
         }
         let id = doc.widget_id();
+        if doc.large.is_none() {
+            let incoming = if ui.memory(|m| m.has_focus(id)) {
+                ui.input(|i| {
+                    i.events
+                        .iter()
+                        .map(|event| match event {
+                            egui::Event::Paste(text)
+                            | egui::Event::Text(text)
+                            | egui::Event::Ime(egui::ImeEvent::Commit(text)) => text.len(),
+                            _ => 0,
+                        })
+                        .sum()
+                })
+            } else {
+                0
+            };
+            if incoming > 0 || doc.revision != revision_at_start {
+                doc.prepare_input(incoming);
+                if doc.large.is_some() {
+                    doc.forget_widget(ui.ctx());
+                }
+            }
+        }
         if let Some(large) = &mut doc.large {
             let extension = doc.path.extension().and_then(|ext| ext.to_str());
             let mut dirty = workspace.dirty.lock().unwrap();
@@ -530,12 +570,17 @@ impl Ide {
                 (marks, self.git.repository),
             ) {
                 doc.revision = doc.revision.wrapping_add(1);
-                if large.dirty() {
+                if saving || large.dirty() {
                     dirty.insert(doc.path.clone());
                 } else {
                     dirty.remove(&doc.path);
                 }
                 ui.ctx().request_repaint();
+            }
+            if std::mem::take(&mut large.input_rejected) {
+                result = Err(anyhow::anyhow!(
+                    "Edit rejected. Text must fit within 16 MiB and contain no NUL characters."
+                ));
             }
         } else {
             doc.highlighter();
@@ -579,13 +624,12 @@ impl Ide {
                         .desired_width((minimum.x - gutter - 7.0).max(90.0))
                         .desired_rows(1)
                         .lock_focus(true)
-                        .char_limit(EDIT_LIMIT / 2)
                         .layouter(&mut layouter)
                         .show(ui);
                     if output.response.changed() {
                         doc.revision = doc.revision.wrapping_add(1);
                         ui.ctx().request_repaint();
-                        if doc.dirty() {
+                        if saving || doc.dirty() {
                             dirty.insert(doc.path.clone());
                         } else {
                             dirty.remove(&doc.path);
@@ -650,6 +694,12 @@ impl Ide {
         if clear_recovery {
             let path = doc.path.clone();
             result = result.and_then(|()| self.clear_recovery(&path));
+        }
+        if let Some((path, rope, query, replace)) = replace_large {
+            self.replace_large(path, rope, query, replace);
+        }
+        if overwrite {
+            self.start_saves(false, true);
         }
         if changed {
             self.schedule_recovery();
