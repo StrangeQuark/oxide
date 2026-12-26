@@ -15,7 +15,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_FILES: usize = 60_000;
-const MAX_HITS: usize = 1000;
+pub(crate) const MAX_HITS: usize = 1000;
 
 pub fn files(root: &Path, abort: &CancellationToken) -> Vec<PathBuf> {
     WalkBuilder::new(root)
