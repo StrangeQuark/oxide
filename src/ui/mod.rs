@@ -4,13 +4,16 @@ mod diff;
 mod large_editor;
 mod markdown;
 mod overview;
+mod sidebar_icon;
 mod workbench;
+mod workspace_search;
 
 use crate::app::{Dialog, Ide, Sidebar};
 use eframe::egui::{
     self, Button, Color32, CursorIcon, Frame, Key, Margin, Modifiers, Panel, PointerButton,
     RichText, Sense, Ui, Vec2, ViewportCommand,
 };
+use sidebar_icon::Icon;
 
 pub fn accent(ui: &Ui) -> Color32 {
     ui.visuals().hyperlink_color
@@ -177,22 +180,25 @@ impl Ide {
             let width = panel
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(self.sidebar == Sidebar::Files, "Explorer")
-                            .clicked()
-                        {
-                            self.sidebar = Sidebar::Files;
-                        }
-                        if ui
-                            .selectable_label(self.sidebar == Sidebar::Git, "Source Control")
-                            .clicked()
-                        {
-                            self.sidebar = Sidebar::Git;
+                        for (view, icon) in [
+                            (Sidebar::Files, Icon::Explorer),
+                            (Sidebar::Search, Icon::Search),
+                            (Sidebar::Git, Icon::Git),
+                        ] {
+                            if icon.button(ui, Some(self.sidebar == view)).clicked() {
+                                if view == Sidebar::Search {
+                                    self.show_workspace_search();
+                                } else {
+                                    self.sidebar = view;
+                                }
+                            }
                         }
                     });
+                    ui.separator();
                     ui.add_space(6.0);
                     match self.sidebar {
                         Sidebar::Files => self.explorer(ui),
+                        Sidebar::Search => self.search_panel(ui),
                         Sidebar::Git => self.source_control(ui),
                     }
                 })
@@ -361,10 +367,7 @@ impl Ide {
                     )
                     .clicked()
                 {
-                    self.show_dialog(Dialog::Search {
-                        query: String::new(),
-                        regex: false,
-                    });
+                    self.show_workspace_search();
                     ui.close();
                 }
             });
@@ -534,6 +537,15 @@ impl Ide {
         });
     }
 
+    fn show_workspace_search(&mut self) {
+        self.sidebar = Sidebar::Search;
+        self.workspace_search.focus = true;
+        if !self.prefs.explorer {
+            self.prefs.explorer = true;
+            self.schedule_save();
+        }
+    }
+
     fn shortcuts(&mut self, ui: &Ui) {
         let command = Modifiers::COMMAND;
         let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -548,6 +560,9 @@ impl Ide {
             self.prefs.assistant = true;
             self.focus_prompt = true;
             self.schedule_save();
+        }
+        if take(shifted, Key::F) {
+            self.show_workspace_search();
         }
         if self.workspace.is_none() {
             return;
@@ -579,12 +594,7 @@ impl Ide {
         } else if take(command, Key::S) {
             self.save_file(false);
         }
-        if take(shifted, Key::F) {
-            self.show_dialog(Dialog::Search {
-                query: String::new(),
-                regex: false,
-            });
-        } else if take(command, Key::F) && self.selected.is_some() {
+        if take(command, Key::F) && self.selected.is_some() {
             self.find = Some(Default::default());
         }
         if take(command, Key::G) && self.selected.is_some() {

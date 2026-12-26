@@ -112,10 +112,6 @@ pub enum Dialog {
     Quick {
         query: String,
     },
-    Search {
-        query: String,
-        regex: bool,
-    },
     Line {
         input: String,
     },
@@ -183,7 +179,25 @@ pub struct Pending {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Sidebar {
     Files,
+    Search,
     Git,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkspaceSearch {
+    pub query: String,
+    pub regex: bool,
+    pub focus: bool,
+    pub state: SearchState,
+}
+
+#[derive(Default)]
+pub(crate) enum SearchState {
+    #[default]
+    Idle,
+    Searching,
+    Results(Vec<search::Hit>),
+    Failed(String),
 }
 
 pub struct AgentOperation {
@@ -270,8 +284,7 @@ pub struct Ide {
     pub detail: Option<String>,
     pub find: Option<(String, String)>,
     pub files: Option<search::FileIndex>,
-    pub hits: Vec<search::Hit>,
-    pub searching: bool,
+    pub(crate) workspace_search: WorkspaceSearch,
     pub diagnostics: bool,
     pub metrics: Option<(Instant, diagnostics::Metrics, f64)>,
     pub focus_dialog: bool,
@@ -371,8 +384,7 @@ impl Ide {
             detail: error,
             find: None,
             files: None,
-            hits: Vec::new(),
-            searching: false,
+            workspace_search: WorkspaceSearch::default(),
             diagnostics: false,
             metrics: None,
             focus_dialog: false,
@@ -638,8 +650,8 @@ impl Ide {
         self.file_scan = None;
         self.refresh_paths.clear();
         self.find = None;
-        self.hits.clear();
-        self.searching = false;
+        self.workspace_search = WorkspaceSearch::default();
+        self.workspace_search.focus = self.sidebar == Sidebar::Search;
         self.workspace = Some(workspace.clone());
         self.status = format!("Opened {}", workspace.root.display());
         self.recovery_due = None;
@@ -936,18 +948,20 @@ impl Ide {
         );
     }
 
-    pub fn search(&mut self, query: String, regex: bool) {
+    pub(crate) fn search_workspace(&mut self) {
         let Some(workspace) = &self.workspace else {
             return;
         };
         self.stop_search.cancel();
-        self.stop_search = self.work_abort.child_token();
         self.search_id += 1;
-        self.hits.clear();
-        self.searching = !query.trim().is_empty();
-        if !self.searching {
+        if self.workspace_search.query.trim().is_empty() {
+            self.workspace_search.state = SearchState::Idle;
             return;
         }
+        self.workspace_search.state = SearchState::Searching;
+        self.stop_search = self.work_abort.child_token();
+        let query = self.workspace_search.query.clone();
+        let regex = self.workspace_search.regex;
         let root = workspace.root.clone();
         let abort = self.stop_search.clone();
         let id = self.search_id;
@@ -961,12 +975,6 @@ impl Ide {
             },
             false,
         );
-    }
-
-    pub fn cancel_search(&mut self) {
-        self.stop_search.cancel();
-        self.search_id += 1;
-        self.searching = false;
     }
 
     fn bump_git(&mut self) {
@@ -2695,11 +2703,10 @@ impl Ide {
             }
             Task::Search(id, result) => {
                 if id == self.search_id {
-                    self.searching = false;
-                    match result {
-                        Ok(hits) => self.hits = hits,
-                        Err(error) => self.fail(error),
-                    }
+                    self.workspace_search.state = match result {
+                        Ok(hits) => SearchState::Results(hits),
+                        Err(error) => SearchState::Failed(error.to_string()),
+                    };
                 }
             }
             Task::Folder(path) => {

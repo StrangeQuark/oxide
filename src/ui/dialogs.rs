@@ -249,6 +249,7 @@ impl Ide {
                                 self.open_doc(path.clone(), None)?;
                             }
                             self.tree.invalidate();
+                            self.tree.reveal(&workspace.root, &path);
                             self.invalidate_files();
                             self.selected_path = Some(path);
                             Ok(())
@@ -374,37 +375,6 @@ impl Ide {
                     } else { ui.spinner(); }
                     if let Some(path) = chosen {
                         let result = self.open_doc(path, None);
-                        keep = result.is_err();
-                        self.report(result);
-                    }
-                }
-                Dialog::Search { query, regex } => {
-                    ui.heading("Search Workspace"); ui.weak("Searches files up to 1 MiB");
-                    let response = ui.add(TextEdit::singleline(query).desired_width(f32::INFINITY).hint_text("Search file contents"));
-                    if focus { response.request_focus(); }
-                    if ui.checkbox(regex, "Regular expression").on_hover_cursor(CursorIcon::PointingHand).changed() || response.changed() {
-                        self.search(query.clone(), *regex);
-                    }
-                    if self.searching { ui.spinner(); }
-                    else if !query.is_empty() { ui.weak(format!("{} matches{}", self.hits.len(),
-                        if self.hits.len() == 1000 { " · result limit reached" } else { "" })); }
-                    let mut open = None;
-                    ScrollArea::vertical().id_salt("search-results").max_height(365.0)
-                        .show_rows(ui, 35.0, self.hits.len(), |ui, range| {
-                            for hit in &self.hits[range] {
-                                let path = self.workspace.as_ref().and_then(|workspace|
-                                    hit.path.strip_prefix(&workspace.root).ok()).unwrap_or(&hit.path);
-                                ui.horizontal(|ui| {
-                                    if ui.link(format!("{}:{}", path.display(), hit.line)).clicked() {
-                                        open = Some((hit.path.clone(), hit.line));
-                                    }
-                                    ui.add(egui::Label::new(RichText::new(&hit.text).monospace().weak()).truncate());
-                                });
-                                ui.separator();
-                            }
-                        });
-                    if let Some((path, line)) = open {
-                        let result = self.open_doc(path, Some(line));
                         keep = result.is_err();
                         self.report(result);
                     }
@@ -654,9 +624,6 @@ impl Ide {
         if keep {
             self.dialog = Some(dialog);
         } else {
-            if matches!(dialog, Dialog::Search { .. }) {
-                self.cancel_search();
-            }
             if let Some(next) = next {
                 self.show_dialog(next);
             } else if matches!(dialog, Dialog::Comparing(_) | Dialog::RecoveryDiff { .. }) {

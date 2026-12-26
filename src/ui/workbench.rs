@@ -1,4 +1,7 @@
-use super::{accent, button, diff, heading, overview, primary};
+use super::{
+    accent, button, diff, heading, overview, primary,
+    sidebar_icon::{ACTION_WIDTH, Icon},
+};
 use crate::{
     app::{Dialog, Ide},
     editor::{Conflict, Syntax, label},
@@ -36,20 +39,51 @@ impl Ide {
             return;
         };
         ui.horizontal(|ui| {
-            heading(ui, &label(&root));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if button(ui, "Refresh", "Refresh explorer").clicked() {
-                    self.tree.invalidate();
-                    self.invalidate_files();
-                }
-                if button(ui, "+", "New file or folder").clicked() {
+            ui.spacing_mut().item_spacing.x = (ui.spacing().item_spacing.x - 2.0).max(0.0);
+            let title_width = (ui.available_width()
+                - 4.0 * (ACTION_WIDTH + ui.spacing().item_spacing.x))
+                .max(0.0);
+            ui.allocate_ui_with_layout(
+                vec2(title_width, 22.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_width(title_width);
+                    ui.add(
+                        egui::Label::new(RichText::new(label(&root)).size(16.0).strong())
+                            .truncate(),
+                    )
+                    .on_hover_text(root.display().to_string());
+                },
+            );
+            for (directory, icon) in [(false, Icon::NewFile), (true, Icon::NewFolder)] {
+                if icon.button(ui, None).clicked() {
+                    let base = self
+                        .selected_path
+                        .as_deref()
+                        .filter(|path| path.starts_with(&root))
+                        .and_then(|path| {
+                            if path.is_dir() {
+                                Some(path)
+                            } else {
+                                path.parent()
+                            }
+                        })
+                        .filter(|path| path.is_dir())
+                        .unwrap_or(&root);
                     self.show_dialog(Dialog::New {
-                        directory: false,
-                        base: root.clone(),
+                        directory,
+                        base: base.to_owned(),
                         input: String::new(),
                     });
                 }
-            });
+            }
+            if Icon::Refresh.button(ui, None).clicked() {
+                self.tree.invalidate();
+                self.invalidate_files();
+            }
+            if Icon::CollapseAll.button(ui, None).clicked() {
+                self.tree.collapse_all();
+            }
         });
         ui.separator();
         let mut actions = None;
@@ -761,10 +795,7 @@ impl Ide {
                 )
                 .clicked()
             {
-                self.show_dialog(Dialog::Search {
-                    query: String::new(),
-                    regex: false,
-                });
+                self.show_workspace_search();
             }
             if self.workspace.is_none() && !self.prefs.recent.is_empty() {
                 ui.add_space(20.0);

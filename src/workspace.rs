@@ -85,6 +85,21 @@ impl FileTree {
         self.rows = None;
     }
 
+    pub fn collapse_all(&mut self) {
+        self.open.clear();
+        self.rows = None;
+    }
+
+    pub fn reveal(&mut self, root: &Path, path: &Path) {
+        self.open.extend(
+            path.ancestors()
+                .skip(1)
+                .take_while(|parent| *parent != root && parent.starts_with(root))
+                .map(Path::to_owned),
+        );
+        self.rows = None;
+    }
+
     pub fn rows(&mut self, root: &Path) -> &[TreeRow] {
         if self.rows.is_none() {
             let mut rows = Vec::new();
@@ -570,6 +585,30 @@ pub fn append_tail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapse_all_clears_nested_expansions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let parent = root.path().join("src");
+        let nested = parent.join("nested");
+        let file = nested.join("sample.rs");
+        std::fs::create_dir_all(&nested)?;
+        std::fs::write(&file, "")?;
+
+        let mut tree = FileTree::default();
+        tree.reveal(root.path(), &file);
+        assert!(tree.rows(root.path()).iter().any(|row| row.path == file));
+
+        tree.collapse_all();
+        let rows = tree.rows(root.path());
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].expanded);
+        tree.toggle(parent);
+        let rows = tree.rows(root.path());
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[1].expanded);
+        Ok(())
+    }
 
     #[test]
     fn watcher_distinguishes_writes_from_directory_changes() {
