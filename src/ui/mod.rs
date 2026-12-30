@@ -8,7 +8,10 @@ mod sidebar_icon;
 mod workbench;
 mod workspace_search;
 
-use crate::app::{Dialog, Ide, Sidebar};
+use crate::{
+    app::{Dialog, Ide, Sidebar},
+    config::Preferences,
+};
 use eframe::egui::{
     self, Button, Color32, CursorIcon, Frame, Key, Margin, Modifiers, Panel, PointerButton,
     RichText, Sense, Ui, Vec2, ViewportCommand,
@@ -380,10 +383,6 @@ impl Ide {
                     .checkbox(&mut self.prefs.assistant, "Assistant")
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .changed();
-                changed |= ui
-                    .checkbox(&mut self.prefs.terminal, "Terminal")
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .changed();
                 if ui
                     .checkbox(&mut self.prefs.dark, "Dark theme")
                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -405,20 +404,28 @@ impl Ide {
                 }
             });
             ui.menu_button("Terminal", |ui| {
-                if ui
-                    .add_enabled(self.workspace.is_some(), Button::new("New Terminal"))
-                    .clicked()
-                {
+                if ui.button("New Terminal").clicked() {
                     let result = self.new_terminal();
                     self.report(result);
                     ui.close();
                 }
-                if ui
-                    .add_enabled(self.workspace.is_some(), Button::new("Toggle     Ctrl+`"))
-                    .clicked()
-                {
+                if ui.button("Toggle     Ctrl+`").clicked() {
                     self.toggle_terminal();
                     ui.close();
+                }
+                ui.separator();
+                let mut startup = self.prefs.terminal_on_startup;
+                if ui
+                    .checkbox(&mut startup, "Open Terminal at Startup")
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .changed()
+                {
+                    let result =
+                        Preferences::set_terminal_on_startup(&self.locations.state, startup);
+                    if result.is_ok() {
+                        self.prefs.terminal_on_startup = startup;
+                    }
+                    self.report(result);
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -564,14 +571,14 @@ impl Ide {
         if take(shifted, Key::F) {
             self.show_workspace_search();
         }
-        if self.workspace.is_none() {
-            return;
-        }
         if take(shifted, Key::Backtick) {
             let result = self.new_terminal();
             self.report(result);
         } else if take(command, Key::Backtick) {
             self.toggle_terminal();
+        }
+        if self.workspace.is_none() {
+            return;
         }
         let terminal = self.tabs.get(self.term).is_some_and(|term| {
             self.prefs.terminal

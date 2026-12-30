@@ -265,6 +265,7 @@ pub struct Preferences {
     pub explorer: bool,
     pub assistant: bool,
     pub terminal: bool,
+    pub terminal_on_startup: bool,
     pub explorer_width: f32,
     pub assistant_width: f32,
     pub terminal_height: f32,
@@ -292,6 +293,7 @@ impl Default for Preferences {
             explorer: true,
             assistant: true,
             terminal: false,
+            terminal_on_startup: true,
             explorer_width: 238.0,
             assistant_width: 404.0,
             terminal_height: 235.0,
@@ -341,6 +343,13 @@ impl Preferences {
             .retain(|root, _| saved.recent.contains(root));
         save_json(&Self::path(state), &saved)?;
         Ok(saved)
+    }
+
+    pub(crate) fn set_terminal_on_startup(state: &Path, enabled: bool) -> Result<()> {
+        let _lock = lock_state(state, "preferences.lock")?;
+        let mut saved = Self::load(state)?;
+        saved.terminal_on_startup = enabled;
+        save_json(&Self::path(state), &saved)
     }
 
     pub(crate) fn set_trust(state: &Path, root: &Path, trusted: bool) -> Result<Vec<PathBuf>> {
@@ -417,6 +426,22 @@ pub(crate) fn save_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_startup_defaults_on_and_keeps_an_explicit_opt_out() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        fs::write(Preferences::path(state.path()), r#"{"terminal":false}"#)?;
+        let mut stale = Preferences::load(state.path())?;
+        assert!(stale.terminal_on_startup);
+
+        Preferences::set_terminal_on_startup(state.path(), false)?;
+        stale.terminal = true;
+        stale.save(state.path(), &[], &[])?;
+        let saved = Preferences::load(state.path())?;
+        assert!(saved.terminal);
+        assert!(!saved.terminal_on_startup);
+        Ok(())
+    }
 
     #[test]
     fn preference_saves_do_not_change_trust_from_another_window() -> Result<()> {

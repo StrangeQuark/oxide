@@ -335,7 +335,8 @@ impl Ide {
             Ok(config) => (config, None),
             Err(error) => (Config::load(Path::new(""))?, Some(error.to_string())),
         };
-        let prefs = Preferences::load(&locations.state).unwrap_or_default();
+        let mut prefs = Preferences::load(&locations.state).unwrap_or_default();
+        prefs.terminal = prefs.terminal_on_startup;
         let history = History::load(&locations.state).unwrap_or_default();
         let ctx = cc.egui_ctx.clone();
         let preferences_watch = watch_preferences(&locations.state, ctx.clone()).ok();
@@ -433,6 +434,9 @@ impl Ide {
             && let Err(error) = this.open_workspace(root)
         {
             this.fail(error);
+        }
+        if this.workspace.is_none() {
+            this.start_default_terminal();
         }
         this.check_agent_updates();
         Ok(this)
@@ -569,10 +573,11 @@ impl Ide {
         }
     }
 
-    fn reload_trust(&mut self) -> Result<()> {
+    fn reload_shared_preferences(&mut self) -> Result<()> {
         let result = Preferences::load(&self.locations.state);
         match result {
             Ok(saved) => {
+                self.prefs.terminal_on_startup = saved.terminal_on_startup;
                 self.apply_trust(saved.trusted);
                 Ok(())
             }
@@ -694,6 +699,7 @@ impl Ide {
             false,
         );
         self.git_due = Some(Instant::now());
+        self.start_default_terminal();
         self.schedule_save();
         if self
             .recovery
@@ -1069,7 +1075,7 @@ impl Ide {
         if self.git_running {
             return;
         }
-        if let Err(error) = self.reload_trust() {
+        if let Err(error) = self.reload_shared_preferences() {
             self.fail(error);
             return;
         }
@@ -1161,17 +1167,36 @@ impl Ide {
     }
 
     pub fn new_terminal(&mut self) -> Result<()> {
+        self.open_terminal(true)
+    }
+
+    fn start_default_terminal(&mut self) {
+        if self.prefs.terminal_on_startup && self.prefs.terminal {
+            let result = self.open_terminal(false);
+            self.report(result);
+        }
+    }
+
+    fn open_terminal(&mut self, focus: bool) -> Result<()> {
         if self.tabs.len() >= MAX_TERMINALS {
             bail!("Close a terminal tab before opening another");
         }
-        let root = self.workspace()?.root.clone();
+        let root = if let Some(workspace) = &self.workspace {
+            workspace.root.clone()
+        } else if let Some(dirs) =
+            directories::BaseDirs::new().filter(|dirs| dirs.home_dir().is_dir())
+        {
+            dirs.home_dir().to_owned()
+        } else {
+            std::env::current_dir().context("Could not find a directory for the terminal")?
+        };
         let serial = self.sequence() as usize;
         let mut terminal = Terminal::shell(serial, &self.ctx, &root, &self.config.shell())?;
         terminal.label = format!("Shell {}", self.tabs.len() + 1);
         self.tabs.push(terminal);
         self.term = self.tabs.len() - 1;
         self.prefs.terminal = true;
-        self.focus_terminal = true;
+        self.focus_terminal = focus;
         self.schedule_save();
         Ok(())
     }
@@ -1240,7 +1265,7 @@ impl Ide {
     }
 
     fn start_codex_account(&mut self, mode: CodexMode) -> Result<u64> {
-        self.reload_trust()?;
+        self.reload_shared_preferences()?;
         let workspace = if self.trusted() {
             self.workspace()?.clone()
         } else {
@@ -1393,7 +1418,7 @@ impl Ide {
     }
 
     pub fn connect(&mut self, key: u64) -> Result<()> {
-        self.reload_trust()?;
+        self.reload_shared_preferences()?;
         if !self.trusted() {
             self.show_dialog(Dialog::Trust);
             return Ok(());
@@ -1800,7 +1825,7 @@ impl Ide {
     }
 
     pub fn submit(&mut self, key: u64) -> Result<()> {
-        self.reload_trust()?;
+        self.reload_shared_preferences()?;
         anyhow::ensure!(
             self.trusted(),
             "Trust this workspace before sending a prompt"
@@ -2777,7 +2802,7 @@ impl Ide {
             .as_ref()
             .is_some_and(|(_, changed)| changed.swap(false, Ordering::AcqRel))
         {
-            let result = self.reload_trust();
+            let result = self.reload_shared_preferences();
             self.report(result);
         }
         for _ in 0..48 {
