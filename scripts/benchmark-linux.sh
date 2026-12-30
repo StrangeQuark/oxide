@@ -65,6 +65,10 @@ start() {
     local state=$1
     shift
     mkdir -p "$state"
+    # Keep idle and editor samples separate from the terminal workload below.
+    if [[ ! -e "$state/preferences.json" ]]; then
+        printf '{"terminal_on_startup":false}\n' > "$state/preferences.json"
+    fi
     local begin end
     begin=$(date +%s%N)
     OXIDE_STATE_DIR="$state" "$binary" "$@" >"$scratch/oxide.log" 2>&1 &
@@ -215,7 +219,7 @@ stop
 
 state="$scratch/agent-state"
 mkdir -p "$state"
-printf '{"trusted":["%s"]}\n' "$project" > "$state/preferences.json"
+printf '{"trusted":["%s"],"terminal_on_startup":false}\n' "$project" > "$state/preferences.json"
 cat > "$state/config.toml" <<SETTINGS
 [[agents]]
 id = "codex"

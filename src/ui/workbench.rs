@@ -302,7 +302,7 @@ impl Ide {
             };
         }
         if self.tabs.is_empty() {
-            ui.weak("Start a shell in this workspace.");
+            ui.weak("Start a shell.");
             return;
         }
         let mut restart = false;
