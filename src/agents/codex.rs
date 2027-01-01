@@ -359,9 +359,10 @@ impl Wire {
                     .join("\n");
                 let text = if text.is_empty()
                     && item["content"].as_array().is_some_and(|content| {
-                        content.iter().any(|input| matches!(input["type"].as_str(), Some("image" | "localImage")))
-                    })
-                {
+                        content.iter().any(|input| {
+                            matches!(input["type"].as_str(), Some("image" | "localImage"))
+                        })
+                    }) {
                     "[Image]".into()
                 } else {
                     text

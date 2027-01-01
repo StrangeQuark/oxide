@@ -449,10 +449,15 @@ impl Conversation {
                     replay.restore_prompt_metadata(&self.transcript);
                     // Some providers omit image-only prompts or rewrite prompt text on replay.
                     // Keep the cached transcript if replay would discard a saved attachment.
-                    let restored: std::collections::HashSet<_> = replay.messages.iter()
+                    let restored: std::collections::HashSet<_> = replay
+                        .messages
+                        .iter()
                         .flat_map(|message| message.images.iter().map(|image| &image.id))
                         .collect();
-                    if self.transcript.messages.iter()
+                    if self
+                        .transcript
+                        .messages
+                        .iter()
                         .flat_map(|message| &message.images)
                         .all(|image| restored.contains(&image.id))
                     {
@@ -476,7 +481,9 @@ impl Conversation {
                     .duration_since(UNIX_EPOCH)
                     .ok()
                     .map(|time| time.as_secs());
-                message.images = self.pending_prompt_images.iter()
+                message.images = self
+                    .pending_prompt_images
+                    .iter()
                     .map(|image| image.stored.clone())
                     .collect();
                 self.transcript.push(message, false);
@@ -656,7 +663,12 @@ mod tests {
         conversation.apply(Event::PromptStarted("Follow-up".into()));
 
         let transcript = &conversation.transcript;
-        assert_eq!(transcript.images[&transcript.messages[0].turn][0].stored.label, "Screenshot.png");
+        assert_eq!(
+            transcript.images[&transcript.messages[0].turn][0]
+                .stored
+                .label,
+            "Screenshot.png"
+        );
         assert!(!transcript.images.contains_key(&transcript.messages[1].turn));
         assert!(conversation.pending_prompt_images.is_empty());
     }
@@ -666,11 +678,13 @@ mod tests {
         for provider_includes_prompt in [true, false] {
             let mut conversation = Conversation::new(1, "codex".into(), None);
             conversation.apply(Event::PromptStarted("[Image]".into()));
-            conversation.transcript.messages[0].images.push(StoredImage {
-                id: "123-456-1".into(),
-                label: "Screenshot.png".into(),
-                data: Default::default(),
-            });
+            conversation.transcript.messages[0]
+                .images
+                .push(StoredImage {
+                    id: "123-456-1".into(),
+                    label: "Screenshot.png".into(),
+                    data: Default::default(),
+                });
             conversation.apply(Event::ReplayStarted);
             if provider_includes_prompt {
                 conversation.apply(Event::Update(Update::Message(Message::new(
