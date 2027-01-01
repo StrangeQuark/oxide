@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Oxide
+Comment=Native IDE for local coding agents
+Exec=oxide
+Icon=io.github.strangequark.oxide
+Terminal=false
+Categories=Development;IDE;

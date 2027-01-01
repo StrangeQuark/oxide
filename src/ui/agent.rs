@@ -198,7 +198,9 @@ fn attachment_chips(ui: &mut Ui, draft: &mut Draft, queued: bool, action: &mut O
                     if ui
                         .add_enabled(
                             !queued,
-                            Button::new("×").small().min_size(egui::vec2(remove_width, 0.0)),
+                            Button::new("×")
+                                .small()
+                                .min_size(egui::vec2(remove_width, 0.0)),
                         )
                         .on_hover_text(format!("Remove {label}"))
                         .clicked()
@@ -1114,7 +1116,9 @@ fn render_turn(
             .filter(|(_, item)| item.role == Role::User)
         {
             let images = transcript.images.get(&turn).map_or(&[][..], Vec::as_slice);
-            ui.push_id(("prompt", index), |ui| user_bubble(ui, message, images, action));
+            ui.push_id(("prompt", index), |ui| {
+                user_bubble(ui, message, images, action)
+            });
         }
 
         if working {
@@ -1291,12 +1295,7 @@ pub(super) fn diff_counts(ui: &mut Ui, added: usize, removed: usize) {
     });
 }
 
-fn user_bubble(
-    ui: &mut Ui,
-    message: &Message,
-    images: &[SentImage],
-    action: &mut Option<Action>,
-) {
+fn user_bubble(ui: &mut Ui, message: &Message, images: &[SentImage], action: &mut Option<Action>) {
     let bubble = ui
         .with_layout(Layout::right_to_left(Align::Min), |ui| {
             let width = ui.available_width() * 0.8;
@@ -1823,7 +1822,9 @@ mod tests {
                 },
             ]);
         }
-        assert!(matches!(action, Some(Action::PreviewSentImage(image)) if image.stored.label == "Screenshot.png"));
+        assert!(
+            matches!(action, Some(Action::PreviewSentImage(image)) if image.stored.label == "Screenshot.png")
+        );
     }
 
     #[test]
@@ -1864,7 +1865,9 @@ mod tests {
                     primitives
                         .iter()
                         .find_map(|item| match &item.primitive {
-                            egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == texture.id() => {
+                            egui::epaint::Primitive::Mesh(mesh)
+                                if mesh.texture_id == texture.id() =>
+                            {
                                 Some(mesh.calc_bounds().min)
                             }
                             _ => None,
@@ -1874,7 +1877,10 @@ mod tests {
                 .collect();
 
             for row in positions.chunks(images_per_row) {
-                assert!(row.iter().all(|position| position.y == row[0].y), "{width}: {positions:?}");
+                assert!(
+                    row.iter().all(|position| position.y == row[0].y),
+                    "{width}: {positions:?}"
+                );
                 assert!(row.windows(2).all(|pair| pair[0].x < pair[1].x));
             }
             if images_per_row < positions.len() {

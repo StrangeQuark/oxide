@@ -1,4 +1,7 @@
-use super::{Attachment, Conversation, Dialog, Ide, SentImage, StoredImage, Task, config, egui, history, label};
+use super::{
+    Attachment, Conversation, Dialog, Ide, SentImage, StoredImage, Task, config, egui, history,
+    label,
+};
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageFormat, RgbaImage, imageops::FilterType};
 use std::{io::Cursor, path::Path, sync::Arc};
@@ -142,9 +145,15 @@ impl Ide {
                         preview(&decoded, 320, 200),
                         egui::TextureOptions::LINEAR,
                     );
-                    conversation.transcript.images.entry(message.turn).or_default().push(
-                        SentImage { stored: image.clone(), thumbnail },
-                    );
+                    conversation
+                        .transcript
+                        .images
+                        .entry(message.turn)
+                        .or_default()
+                        .push(SentImage {
+                            stored: image.clone(),
+                            thumbnail,
+                        });
                 }
             }
         }

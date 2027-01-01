@@ -6,8 +6,9 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
+    fs,
     hash::{DefaultHasher, Hash, Hasher},
-    fs, io,
+    io,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -59,7 +60,10 @@ fn image_dir(state: &Path) -> PathBuf {
 }
 
 pub(super) fn image_path(state: &Path, id: &str) -> Option<PathBuf> {
-    if id.is_empty() || id.len() > 80 || !id.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-') {
+    if id.is_empty()
+        || id.len() > 80
+        || !id.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-')
+    {
         return None;
     }
     Some(image_dir(state).join(id))
@@ -259,12 +263,15 @@ impl History {
         history.trim();
         let bytes = history.encode()?;
         let mut live_images = HashSet::new();
-        for image in history.entries.iter_mut()
+        for image in history
+            .entries
+            .iter_mut()
             .flat_map(|entry| &mut entry.messages)
             .flat_map(|message| &mut message.images)
         {
             if let Some(path) = image_path(state, &image.id) {
-                if live_images.insert(image.id.clone()) && !image.data.is_empty() && !path.is_file() {
+                if live_images.insert(image.id.clone()) && !image.data.is_empty() && !path.is_file()
+                {
                     config::save_state(&path, |file| Ok(file.write_all(&image.data)?))?;
                 }
                 image.data = Default::default();

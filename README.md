@@ -17,6 +17,8 @@ Run without a path to reopen the most recent workspace or select a folder. Nativ
 
 `./scripts/package.sh` uses jq to collect dependency notices and produces a stripped Linux release tarball and checksum under `dist/`. Package on the oldest Linux distribution you intend to support, since the executable links against system libraries. Ubuntu 24.04 is the CI build target.
 
+Published Linux x86-64 releases include a `.deb`, a `.tar.gz`, and an AppImage with SHA-256 checksums. Install the `.deb` with `sudo apt install ./oxide_<version>_amd64.deb`, extract the tarball and run `oxide`, or make the AppImage executable and run it. On systems with FUSE disabled, launch the AppImage with `--appimage-extract-and-run`. The portable formats use the host's desktop libraries and tools described above.
+
 ## Workflow
 
 1. Open a workspace and select **Workspace Trust** in the status bar when you are ready to run agents there.
@@ -64,3 +66,9 @@ cargo build --locked --release
 ```
 
 Default tests use deterministic local agent fixtures. For opt-in live tests, see [agent compatibility](docs/agent-compatibility.md). The [architecture](docs/architecture.md), [security and authentication](docs/security.md), and [Linux performance measurements](docs/performance.md) describe the implementation and verification limits.
+
+### Publishing a release
+
+Set `[package].version` in `Cargo.toml` and run `cargo check` to refresh `Cargo.lock`. When those changes reach `main`, Linux CI runs the Rust tests and exercises the release binary on X11. If the version is newer than the published releases, CI builds and verifies all three packages, then publishes `v<version>` on GitHub. The first release uses the version already in the manifest.
+
+To build all formats locally, install `jq`, `curl`, `file`, `dpkg-dev`, `desktop-file-utils`, and `squashfs-tools`, then run `./scripts/package.sh --all`. Run `./scripts/test-linux-packages.sh dist <version>` to check the resulting packages.
