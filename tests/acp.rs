@@ -499,12 +499,28 @@ async fn crash_and_unexpected_eof_clean_up_the_agent_group() {
             assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
             if scenario == "eof" {
                 let child = std::fs::read_to_string(test.dir.path().join("fixture-child")).unwrap();
-                let stat =
-                    std::fs::read_to_string(format!("/proc/{child}/stat")).unwrap_or_default();
-                let state = stat
-                    .rsplit_once(')')
-                    .and_then(|(_, fields)| fields.split_whitespace().next());
-                assert!(matches!(state, None | Some("Z" | "X")), "{stat}");
+                let child: u32 = child
+                    .trim()
+                    .parse()
+                    .expect("fixture must record a child PID");
+                let path = format!("/proc/{child}/stat");
+                // SIGKILL may still be pending in the descendant after the agent is reaped.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    let stat = match std::fs::read_to_string(&path) {
+                        Ok(stat) => stat,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(error) => panic!("could not read {path}: {error}"),
+                    };
+                    let state = stat
+                        .rsplit_once(')')
+                        .and_then(|(_, fields)| fields.split_whitespace().next());
+                    if matches!(state, Some("Z" | "X")) {
+                        break;
+                    }
+                    assert!(tokio::time::Instant::now() < deadline, "{stat}");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
             }
         }
     }
