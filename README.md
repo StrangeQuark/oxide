@@ -19,6 +19,8 @@ Run without a path to reopen the most recent workspace or select a folder. Nativ
 
 Published Linux x86-64 releases include a `.deb`, a `.tar.gz`, and an AppImage with SHA-256 checksums. Install the `.deb` with `sudo apt install ./oxide_<version>_amd64.deb`, extract the tarball and run `oxide`, or make the AppImage executable and run it. On systems with FUSE disabled, launch the AppImage with `--appimage-extract-and-run`. The portable formats use the host's desktop libraries and tools described above.
 
+Oxide checks for newer stable releases at startup. **Yes** downloads and verifies the update. For a `.deb` install, Oxide asks for administrator approval through `pkexec`. For an AppImage or extracted tarball, Oxide replaces the AppImage or executable in place. Restart when you're ready to use the new version. Source builds open the release page. **No** dismisses the prompt until the next launch. **No - Don’t Ask Again** turns off the check, which you can re-enable under **View → Check for Oxide Updates at Startup**. Portable installations need `curl`, CA certificates, and `sha256sum` for updates. Tarball updates also need `tar` and `gzip`.
+
 ## Workflow
 
 1. Open a workspace and select **Workspace Trust** in the status bar when you are ready to run agents there.

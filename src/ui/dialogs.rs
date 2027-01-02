@@ -7,6 +7,7 @@ use crate::{
     },
     app::{Dialog, Ide, Pending},
     editor::label,
+    updates::Installed,
 };
 use eframe::egui::{
     self, Align, Button, CursorIcon, Key, Modal, RichText, ScrollArea, TextEdit, Ui,
@@ -19,12 +20,22 @@ impl Ide {
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
+        if matches!(dialog, Dialog::AppUpdate(_)) && !self.prefs.check_for_app_updates {
+            return;
+        }
         let mut keep = true;
         let mut next = None;
         let history_confirmation = matches!(dialog, Dialog::RemoveHistory { .. });
+        let app_update = matches!(
+            dialog,
+            Dialog::AppUpdate(_) | Dialog::AppUpdating | Dialog::AppUpdateFinished(_)
+        );
         let image_preview = matches!(dialog, Dialog::ImagePreview { .. });
         let modal = if image_preview {
             Modal::new(egui::Id::unique("image-preview-dialog"))
+        } else if app_update {
+            Modal::new(egui::Id::unique("app-update-dialog"))
+                .frame(egui::Frame::popup(&ctx.style_of(ctx.theme())).inner_margin(16))
         } else if history_confirmation {
             Modal::new(egui::Id::unique("history-confirmation"))
                 .frame(egui::Frame::popup(&ctx.style_of(ctx.theme())).inner_margin(16))
@@ -40,11 +51,61 @@ impl Ide {
                 fitted_width.max(420.0).min(viewport_width * 0.9)
             } else if history_confirmation {
                 360.0_f32.min((viewport_width - 48.0).max(0.0))
+            } else if app_update {
+                408.0_f32.min((viewport_width - 48.0).max(0.0))
             } else {
                 viewport_width.mul_add(0.66, 0.0).clamp(415.0, 875.0)
             });
             let focus = std::mem::take(&mut self.focus_dialog);
             match &mut dialog {
+                Dialog::AppUpdate(offer) => {
+                    ui.heading("Update Oxide?");
+                    ui.label(format!("Oxide {} is available. You’re running {}.", offer.version, env!("CARGO_PKG_VERSION")));
+                    ui.weak(offer.install_description());
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if primary(ui, "Yes").clicked() {
+                            if offer.can_install() {
+                                self.install_app_update(offer.clone());
+                                next = Some(Dialog::AppUpdating);
+                            } else {
+                                self.open_browser(offer.release_page());
+                            }
+                            keep = false;
+                        }
+                        if ui.button("No").clicked() {
+                            keep = false;
+                        }
+                        if ui.button("No - Don't Ask Again").clicked() {
+                            let result = self.set_app_update_checks(false);
+                            keep = result.is_err();
+                            self.report(result);
+                        }
+                    });
+                }
+                Dialog::AppUpdating => {
+                    ui.heading("Updating Oxide");
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Downloading, verifying, and installing the update…");
+                    });
+                }
+                Dialog::AppUpdateFinished(result) => match result {
+                    Ok(Installed::Restart(version)) => {
+                        ui.heading(format!("Oxide {version} installed"));
+                        ui.label("Restart Oxide when you’re ready to use the new version.");
+                    }
+                    Ok(Installed::ManualDeb { path, reason }) => {
+                        ui.heading("Install the verified Oxide package");
+                        ui.label(reason.as_str());
+                        ui.label("Open the .deb with your package installer or run sudo apt install with this file.");
+                        ui.monospace(path.display().to_string());
+                    }
+                    Err(error) => {
+                        ui.heading("Could not update Oxide");
+                        ui.label(format!("{error:#}"));
+                    }
+                },
                 Dialog::Switch(path) => {
                     ui.heading("Switch workspace?");
                     ui.label(path.display().to_string());
@@ -606,7 +667,7 @@ impl Ide {
                     }
                 }
             }
-            if keep && !history_confirmation && !image_preview {
+            if keep && !history_confirmation && !image_preview && !matches!(dialog, Dialog::AppUpdate(_)) {
                 ui.separator();
                 let close = match dialog {
                     Dialog::AgentUpdates => "Later",
