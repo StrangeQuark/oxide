@@ -317,10 +317,23 @@ async fn verify(package: &Path, asset: &Asset) -> Result<()> {
 
 #[cfg(unix)]
 fn replace_portable(target: Portable, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let old = File::open(&target.path)?;
     old.try_lock()
         .context("Another Oxide window is updating this installation")?;
+    let result = replace_locked_portable(target, &old, write);
+    // A concurrently spawned subprocess can briefly inherit the descriptor before exec.
+    let unlocked = old.unlock();
+    result?;
+    unlocked.context("Could not release the Oxide installation lock")
+}
+
+#[cfg(unix)]
+fn replace_locked_portable(
+    target: Portable,
+    old: &File,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let current = old.metadata()?;
     ensure!(
         (current.dev(), current.ino()) == (target.original.dev(), target.original.ino())

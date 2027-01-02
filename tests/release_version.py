@@ -27,6 +27,16 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertIsNone(release_version("1.0.0-rc.10", ["v1.0.0"]))
         self.assertIsNone(release_version("1.0.0-1", ["v1.0.0-alpha"]))
 
+    def test_a_version_only_bump_preserves_dependency_entries(self):
+        header = 'name = "oxide-ide"\nversion = "0.1.0"\n'
+        registry_entry = header + 'source = "registry+https://example.invalid/index"\n'
+        dependencies = 'dependencies = ["semver"]\n'
+        lock = '\n[[package]]\n'.join(('version = 4\n', registry_entry, header + dependencies))
+        new_header = header.replace("0.1.0", "0.2.0")
+        synced = module.sync_lock_version(lock, "oxide-ide", "0.2.0")
+        self.assertEqual(synced, lock.replace(header + dependencies, new_header + dependencies))
+        self.assertEqual(module.sync_lock_version(synced, "oxide-ide", "0.2.0"), synced)
+
 
 if __name__ == "__main__":
     unittest.main()
