@@ -69,6 +69,6 @@ Default tests use deterministic local agent fixtures. For opt-in live tests, see
 
 ### Publishing a release
 
-Set `[package].version` in `Cargo.toml` and run `cargo check` to refresh `Cargo.lock`. When those changes reach `main`, Linux CI runs the Rust tests and exercises the release binary on X11. If the version is newer than the published releases, CI builds and verifies all three packages, then publishes `v<version>` on GitHub. The first release uses the version already in the manifest.
+Set `[package].version` in `Cargo.toml` and run `cargo check` to refresh `Cargo.lock`. Pull requests run the Rust tests and exercise the release binary on X11. When a new version reaches `main`, CI reuses a passing same-repository PR build if it tested the same Git tree. Otherwise CI tests and builds the `main` checkout. CI then verifies all three packages and publishes `v<version>` on GitHub. The first release uses the version already in the manifest.
 
 To build all formats locally, install `jq`, `curl`, `file`, `dpkg-dev`, `desktop-file-utils`, and `squashfs-tools`, then run `./scripts/package.sh --all`. Run `./scripts/test-linux-packages.sh dist <version>` to check the resulting packages.

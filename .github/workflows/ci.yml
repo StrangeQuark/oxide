@@ -8,7 +8,53 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      artifact: ${{ steps.release.outputs.artifact }}
+      run_id: ${{ steps.release.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Plan the release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          version=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft | not) | .tag_name' | python3 scripts/release-version.py)
+          if [[ -z "$version" ]]; then
+            echo "Cargo package version has already been released or superseded."
+            exit 0
+          fi
+          artifact="oxide-linux-x86_64-$(git rev-parse 'HEAD^{tree}')"
+          if ! run_id=$(bash scripts/find-pr-build.sh "$artifact"); then
+            echo "::warning::Could not check for a reusable PR build."
+            run_id=''
+          fi
+          if [[ -n "$run_id" ]]; then
+            echo "Reusing the tested binary from PR run $run_id."
+          else
+            echo "This release requires a build of the main checkout."
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+
   rust:
+    needs: plan
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'pull_request' ||
+      (needs.plan.result == 'success' && needs.plan.outputs.version != '' &&
+      needs.plan.outputs.run_id == '')) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -17,7 +63,9 @@ jobs:
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev libx11-dev libwayland-dev git ripgrep xvfb xdotool xauth
+          sudo apt-get install -y build-essential pkg-config libgl1-mesa-dev libegl1-mesa-dev \
+            libxkbcommon-dev libx11-dev libwayland-dev git ripgrep xvfb xdotool xauth \
+            libgl1-mesa-dri libx11-xcb1 libxcursor1 libxi6 libxrandr2 libxkbcommon-x11-0
       - name: Install Rust
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
@@ -28,56 +76,52 @@ jobs:
       - run: python3 -B tests/release_version.py
       - name: Check packaging script syntax
         run: |
-          for script in scripts/package.sh scripts/package-linux-desktop.sh scripts/test-linux-packages.sh; do
+          for script in scripts/package.sh scripts/package-linux-desktop.sh scripts/test-linux-packages.sh scripts/find-pr-build.sh; do
             bash -n "$script"
           done
       - run: cargo build --locked --release --bins
       - name: Exercise the release build on X11
         run: OXIDE_BENCH_SKIP_BUILD=1 OXIDE_BENCH_IDLE_SECONDS=1 bash scripts/benchmark-linux.sh
+      - name: Record the tested source tree
+        id: source
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v6
         with:
-          name: oxide-linux-x86_64
+          name: oxide-linux-x86_64-${{ steps.source.outputs.tree }}
           path: target/release/oxide
           if-no-files-found: error
 
   package:
-    needs: rust
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [plan, rust]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.version != '' &&
+      (needs.rust.result == 'success' ||
+      (needs.rust.result == 'skipped' && needs.plan.outputs.run_id != '')) }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      version: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Check for a new Cargo version
-        id: version
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          version=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
-            --jq '.[] | select(.draft | not) | .tag_name' | python3 scripts/release-version.py)
-          if [[ -z "$version" ]]; then
-            echo "Cargo package version has already been released or superseded."
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v8
-        if: steps.version.outputs.version != ''
         with:
-          name: oxide-linux-x86_64
+          name: ${{ needs.plan.outputs.artifact }}
           path: release-bin
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.plan.outputs.run_id || github.run_id }}
       - name: Install packaging tools
-        if: steps.version.outputs.version != ''
         run: |
           sudo apt-get update
           sudo apt-get install -y curl jq file dpkg-dev desktop-file-utils squashfs-tools
           rustup toolchain install 1.100.1 --profile minimal
           rustup override set 1.100.1
       - name: Build and verify the three packages
-        if: steps.version.outputs.version != ''
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           chmod +x release-bin/oxide
           OXIDE_BIN="$PWD/release-bin/oxide" OXIDE_PACKAGE_DIR="$RUNNER_TEMP/packages" scripts/package.sh --all
@@ -85,7 +129,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends "$RUNNER_TEMP/packages/"*.deb
           test "$(/usr/bin/oxide --version)" = "Oxide $VERSION"
       - uses: actions/upload-artifact@v6
-        if: steps.version.outputs.version != ''
         with:
           name: oxide-release-packages
           path: ${{ runner.temp }}/packages/*
@@ -94,7 +137,7 @@ jobs:
 
   publish:
     needs: package
-    if: needs.package.outputs.version != ''
+    if: ${{ !cancelled() && needs.package.result == 'success' && needs.package.outputs.version != '' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
