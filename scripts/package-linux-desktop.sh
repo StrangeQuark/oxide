@@ -40,8 +40,8 @@ Section: editors
 Priority: optional
 Maintainer: Oxide contributors <StrangeQuark@users.noreply.github.com>
 Homepage: https://github.com/StrangeQuark/oxide
-Depends: ${shlibs#shlibs:Depends=}, git, ripgrep, libegl1, libgl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libxkbcommon0, libxkbcommon-x11-0, xdg-utils
-Recommends: ca-certificates, curl, xdg-desktop-portal, xz-utils, zstd
+Depends: ${shlibs#shlibs:Depends=}, git, ripgrep, libegl1, libgl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libxkbcommon0, libxkbcommon-x11-0, xdg-utils, ca-certificates, curl
+Recommends: pkexec, xdg-desktop-portal, xz-utils, zstd
 Description: Native IDE for local coding agents
  Oxide combines a text editor, terminal, Git tools, and agent conversations.
 CONTROL

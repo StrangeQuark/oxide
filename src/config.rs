@@ -266,6 +266,7 @@ pub struct Preferences {
     pub assistant: bool,
     pub terminal: bool,
     pub terminal_on_startup: bool,
+    pub check_for_app_updates: bool,
     pub explorer_width: f32,
     pub assistant_width: f32,
     pub terminal_height: f32,
@@ -294,6 +295,7 @@ impl Default for Preferences {
             assistant: true,
             terminal: false,
             terminal_on_startup: true,
+            check_for_app_updates: true,
             explorer_width: 238.0,
             assistant_width: 404.0,
             terminal_height: 235.0,
@@ -349,6 +351,13 @@ impl Preferences {
         let _lock = lock_state(state, "preferences.lock")?;
         let mut saved = Self::load(state)?;
         saved.terminal_on_startup = enabled;
+        save_json(&Self::path(state), &saved)
+    }
+
+    pub(crate) fn set_check_for_app_updates(state: &Path, enabled: bool) -> Result<()> {
+        let _lock = lock_state(state, "preferences.lock")?;
+        let mut saved = Self::load(state)?;
+        saved.check_for_app_updates = enabled;
         save_json(&Self::path(state), &saved)
     }
 
@@ -440,6 +449,25 @@ mod tests {
         let saved = Preferences::load(state.path())?;
         assert!(saved.terminal);
         assert!(!saved.terminal_on_startup);
+        Ok(())
+    }
+
+    #[test]
+    fn app_update_opt_out_survives_an_unrelated_save_from_another_window() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        fs::write(Preferences::path(state.path()), r#"{"dark":true}"#)?;
+        let mut stale = Preferences::load(state.path())?;
+        assert!(stale.check_for_app_updates);
+
+        Preferences::set_check_for_app_updates(state.path(), false)?;
+        stale.dark = false;
+        stale.save(state.path(), &[], &[])?;
+        let saved = Preferences::load(state.path())?;
+        assert!(!saved.check_for_app_updates);
+        assert!(!saved.dark);
+
+        Preferences::set_check_for_app_updates(state.path(), true)?;
+        assert!(Preferences::load(state.path())?.check_for_app_updates);
         Ok(())
     }
 

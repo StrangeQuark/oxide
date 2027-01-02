@@ -67,7 +67,7 @@ start() {
     mkdir -p "$state"
     # Keep idle and editor samples separate from the terminal workload below.
     if [[ ! -e "$state/preferences.json" ]]; then
-        printf '{"terminal_on_startup":false}\n' > "$state/preferences.json"
+        printf '{"terminal_on_startup":false,"check_for_app_updates":false}\n' > "$state/preferences.json"
     fi
     local begin end
     begin=$(date +%s%N)
@@ -219,7 +219,7 @@ stop
 
 state="$scratch/agent-state"
 mkdir -p "$state"
-printf '{"trusted":["%s"],"terminal_on_startup":false}\n' "$project" > "$state/preferences.json"
+printf '{"trusted":["%s"],"terminal_on_startup":false,"check_for_app_updates":false}\n' "$project" > "$state/preferences.json"
 cat > "$state/config.toml" <<SETTINGS
 [[agents]]
 id = "codex"

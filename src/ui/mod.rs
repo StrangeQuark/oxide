@@ -399,6 +399,16 @@ impl Ide {
                     self.diagnostics = true;
                     ui.close();
                 }
+                ui.separator();
+                let mut check_updates = self.prefs.check_for_app_updates;
+                if ui
+                    .checkbox(&mut check_updates, "Check for Oxide Updates at Startup")
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .changed()
+                {
+                    let result = self.set_app_update_checks(check_updates);
+                    self.report(result);
+                }
                 if changed {
                     self.schedule_save();
                 }

@@ -25,6 +25,7 @@ use crate::{
     recovery::Journal,
     search,
     terminal::{MAX_TERMINALS, Terminal},
+    updates,
     workspace::{FileTree, Workspace},
 };
 use anyhow::{Context, Result, bail};
@@ -75,6 +76,8 @@ pub enum Task {
     Metrics(diagnostics::Metrics),
     AgentChange(Result<()>),
     AgentUpdates(Vec<install::Release>),
+    AppUpdateChecked(Option<updates::Offer>),
+    AppUpdateFinished(Result<updates::Installed>),
     #[cfg(target_os = "linux")]
     Browser(Result<()>),
 }
@@ -89,6 +92,9 @@ pub enum Dialog {
     Trust,
     Agents,
     AgentUpdates,
+    AppUpdate(updates::Offer),
+    AppUpdating,
+    AppUpdateFinished(Result<updates::Installed>),
     InstallAgent(String),
     RemoveAgent(String),
     New {
@@ -295,6 +301,7 @@ pub struct Ide {
     pub agent_setup_error: Option<String>,
     pub agent_updates: BTreeMap<String, install::Release>,
     agent_update_prompt: bool,
+    app_update_prompt: Option<Dialog>,
     pub codex_account: CodexAccount,
     pub codex_draft_settings: Option<CodexDraftSettings>,
     connect_after_folder: Option<String>,
@@ -396,6 +403,7 @@ impl Ide {
             agent_setup_error: None,
             agent_updates: BTreeMap::new(),
             agent_update_prompt: false,
+            app_update_prompt: None,
             codex_account: CodexAccount::Unchecked,
             codex_draft_settings: None,
             connect_after_folder: None,
@@ -439,6 +447,12 @@ impl Ide {
             this.start_default_terminal();
         }
         this.check_agent_updates();
+        if this.prefs.check_for_app_updates {
+            this.job(
+                async { Task::AppUpdateChecked(updates::check().await.ok().flatten()) },
+                true,
+            );
+        }
         Ok(this)
     }
 
@@ -578,6 +592,7 @@ impl Ide {
         match result {
             Ok(saved) => {
                 self.prefs.terminal_on_startup = saved.terminal_on_startup;
+                self.prefs.check_for_app_updates = saved.check_for_app_updates;
                 self.apply_trust(saved.trusted);
                 Ok(())
             }
@@ -916,6 +931,20 @@ impl Ide {
     pub fn show_dialog(&mut self, dialog: Dialog) {
         self.focus_dialog = true;
         self.dialog = Some(dialog);
+    }
+
+    pub(crate) fn set_app_update_checks(&mut self, enabled: bool) -> Result<()> {
+        Preferences::set_check_for_app_updates(&self.locations.state, enabled)?;
+        self.prefs.check_for_app_updates = enabled;
+        Ok(())
+    }
+
+    pub(crate) fn install_app_update(&self, offer: updates::Offer) {
+        let state = self.locations.state.clone();
+        self.job(
+            async move { Task::AppUpdateFinished(updates::install(offer, state).await) },
+            true,
+        );
     }
 
     pub fn quick(&mut self) {
@@ -2527,6 +2556,17 @@ impl Ide {
 
     fn apply_job(&mut self, task: Task) {
         match task {
+            Task::AppUpdateChecked(offer) => {
+                if self.prefs.check_for_app_updates {
+                    self.app_update_prompt = offer.map(Dialog::AppUpdate);
+                }
+            }
+            Task::AppUpdateFinished(result) => {
+                if matches!(self.dialog, Some(Dialog::AppUpdating)) {
+                    self.dialog = None;
+                }
+                self.app_update_prompt = Some(Dialog::AppUpdateFinished(result));
+            }
             Task::AgentUpdates(releases) => {
                 let root = install::managed_root(&self.locations);
                 for release in releases {
@@ -2822,6 +2862,13 @@ impl Ide {
         }
         self.questions
             .retain(|pending| !pending.question.answer.is_closed());
+        if self.dialog.is_none()
+            && self.questions.is_empty()
+            && let Some(dialog) = self.app_update_prompt.take()
+            && (self.prefs.check_for_app_updates || !matches!(dialog, Dialog::AppUpdate(_)))
+        {
+            self.show_dialog(dialog);
+        }
         if self.agent_update_prompt
             && self.dialog.is_none()
             && self.questions.is_empty()

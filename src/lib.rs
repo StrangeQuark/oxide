@@ -9,4 +9,5 @@ mod recovery;
 mod search;
 mod terminal;
 mod ui;
+mod updates;
 pub mod workspace;
